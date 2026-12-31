@@ -38,6 +38,17 @@
           "type": "array",
           "description": "Optional list (max 10) of subtitle track configurations."
         },
+        "infoHash": {
+          "type": "string",
+          "description": "Optional 40-character hexadecimal BitTorrent infoHash linked to this episode.",
+          "minLength": 0,
+          "maxLength": 40,
+          "pattern": "^$|^[a-fA-F0-9]{40}$"
+        },
+        "fileIndex": {
+          "type": "integer",
+          "description": "Optional zero-based video file index inside a multi-episode torrent."
+        },
         "isPublic": {
           "type": "boolean",
           "description": "Explicit visibility flag allowing visitors to stream public episodes."
@@ -235,6 +246,69 @@
         "updatedAt"
       ]
     },
+    "GlobalBackground": {
+      "title": "GlobalBackground",
+      "description": "Public global site wallpaper setting controlled exclusively by verified admins and cached on visitor devices.",
+      "type": "object",
+      "properties": {
+        "settingId": {
+          "type": "string",
+          "enum": ["siteBackground"],
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["preset", "upload", "url"],
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "presetId": {
+          "type": "string",
+          "enum": ["default", "anime-sky", "deep-navy", "aurora-azure", "twilight-blue"],
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "customUrl": {
+          "type": "string",
+          "description": "Empty string for presets, direct http(s)/relative URL for url mode, or compact base64 JPEG/PNG/WebP data URI for upload mode.",
+          "minLength": 0,
+          "maxLength": 250000
+        },
+        "version": {
+          "type": "integer",
+          "description": "Monotonic version incremented whenever the admin updates the global wallpaper."
+        },
+        "isPublic": {
+          "type": "boolean",
+          "description": "Allows single-doc get read for all visitors so global wallpaper syncs consistently."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "settingId",
+        "mode",
+        "presetId",
+        "customUrl",
+        "version",
+        "isPublic",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "AdminUser": {
       "title": "AdminUser",
       "description": "Trusted administrator account record authorized to manage episode links and custom works.",
@@ -418,6 +492,227 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "WatchParty": {
+      "title": "WatchParty",
+      "description": "Shared Watch Party room state synced in real time by a 6-character room code.",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "description": "Unique 6-character uppercase room code.",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "hostName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "seriesId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "seriesTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "seriesCategory": {
+          "type": "string",
+          "enum": ["anime", "movie", "dubbed", "tv"],
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "tmdbId": {
+          "type": "integer",
+          "description": "Optional TMDB numeric identifier (0 if unavailable)."
+        },
+        "seasonNumber": {
+          "type": "integer",
+          "description": "Active season number (1 to 100)."
+        },
+        "episodeId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "episodeNumber": {
+          "type": "integer",
+          "description": "Active episode number (1 to 2000)."
+        },
+        "episodeTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "serverEngine": {
+          "type": "string",
+          "enum": ["nexstream", "native", "embed"],
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "isPlaying": {
+          "type": "boolean"
+        },
+        "currentTime": {
+          "type": "number",
+          "description": "Playback timestamp in seconds (0 to 86400)."
+        },
+        "manualTimestampText": {
+          "type": "string",
+          "description": "Optional MM:SS manual sync timestamp for cross-origin iframe servers.",
+          "minLength": 0,
+          "maxLength": 16
+        },
+        "playbackRevision": {
+          "type": "integer",
+          "description": "Monotonic revision incremented on host sync actions."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "ended"],
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "roomCode",
+        "hostUid",
+        "hostName",
+        "seriesId",
+        "seriesTitle",
+        "seriesCategory",
+        "tmdbId",
+        "seasonNumber",
+        "episodeId",
+        "episodeNumber",
+        "episodeTitle",
+        "serverEngine",
+        "isPlaying",
+        "currentTime",
+        "manualTimestampText",
+        "playbackRevision",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WatchPartyParticipant": {
+      "title": "WatchPartyParticipant",
+      "description": "Active participant presence inside a Watch Party room (no email/PII stored).",
+      "type": "object",
+      "properties": {
+        "roomCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "isHost": {
+          "type": "boolean"
+        },
+        "reportedTime": {
+          "type": "number"
+        },
+        "joinedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "roomCode",
+        "userId",
+        "displayName",
+        "isHost",
+        "reportedTime",
+        "joinedAt",
+        "lastSeenAt"
+      ]
+    },
+    "WatchPartyMessage": {
+      "title": "WatchPartyMessage",
+      "description": "Immutable live chat or system sync message inside a Watch Party room.",
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z0-9]{6}$"
+        },
+        "senderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "senderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["chat", "system"],
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "messageId",
+        "roomCode",
+        "senderUid",
+        "senderName",
+        "text",
+        "kind",
+        "createdAt"
+      ]
     }
   },
   "firestore": {
@@ -449,13 +744,31 @@
       "schema": {
         "$ref": "#/entities/SiteAccessGate"
       },
-      "description": "Stores hashed invite access gate configuration."
+      "description": "Stores single-doc public site configuration: accessGate (hashed invite passcode) and siteBackground (admin-controlled global wallpaper)."
     },
     "/admins/{userId}": {
       "schema": {
         "$ref": "#/entities/AdminUser"
       },
       "description": "Stores authorized administrator UIDs."
+    },
+    "/watchParties/{roomCode}": {
+      "schema": {
+        "$ref": "#/entities/WatchParty"
+      },
+      "description": "Stores Watch Party rooms keyed by 6-character uppercase room code."
+    },
+    "/watchParties/{roomCode}/participants/{userId}": {
+      "schema": {
+        "$ref": "#/entities/WatchPartyParticipant"
+      },
+      "description": "Stores active Watch Party room participants without email/PII."
+    },
+    "/watchParties/{roomCode}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/WatchPartyMessage"
+      },
+      "description": "Stores immutable Watch Party room chat and sync notices."
     }
   }
 }

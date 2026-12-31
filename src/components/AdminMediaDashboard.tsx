@@ -24,8 +24,9 @@ import {
   Lock,
   KeyRound,
   Eye,
-  EyeOff
+  EyeOff,
 } from 'lucide-react';
+import { AdminGlobalWallpaperPanel } from './AdminGlobalWallpaperPanel.tsx';
 import { ALL_MEDIA_WORKS } from '../data/mockData.ts';
 import {
   extractDriveFileId,
@@ -880,10 +881,30 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
                           المصدر الافتراضي المدمج
                         </span>
                       )}
+                      {allSavedConfigs[currentEpisode.id]?.infoHash && (
+                        <span
+                          className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-mono"
+                          title={`infoHash: ${allSavedConfigs[currentEpisode.id]?.infoHash}`}
+                        >
+                          Torrent
+                          {typeof allSavedConfigs[currentEpisode.id]?.fileIndex === 'number'
+                            ? ` · #${allSavedConfigs[currentEpisode.id]?.fileIndex}`
+                            : ''}
+                        </span>
+                      )}
                     </div>
-                    <h3 className="text-xs sm:text-sm font-bold text-white truncate mt-0.5">
-                      {currentEpisode.title}
-                    </h3>
+                    <div className="flex items-center justify-between gap-2 mt-0.5">
+                      <h3 className="text-xs sm:text-sm font-bold text-white truncate">
+                        {currentEpisode.title}
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('episodes')}
+                        className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-300 border border-indigo-500/30 shrink-0 cursor-pointer"
+                      >
+                        استيراد موسم (Magnet)
+                      </button>
+                    </div>
                   </div>
                 </div>
               ) : (
@@ -1230,9 +1251,18 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
                                   <Cloud className="w-3 h-3" />
                                   <span>Google Drive</span>
                                 </span>
-                              ) : (
+                              ) : !custom?.infoHash ? (
                                 <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-neutral-800 text-neutral-400 border border-neutral-700">
                                   محلي
+                                </span>
+                              ) : null}
+                              {custom?.infoHash && (
+                                <span
+                                  className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-mono"
+                                  title={`infoHash: ${custom.infoHash}`}
+                                >
+                                  Torrent
+                                  {typeof custom.fileIndex === 'number' ? ` #${custom.fileIndex}` : ''}
                                 </span>
                               )}
 
@@ -1507,6 +1537,16 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
                     </button>
                   </div>
                 </form>
+              )}
+
+              {/* Global Site Wallpaper Sync Panel (Admin -> All Visitors via siteSettings/siteBackground) */}
+              {isVerifiedAdminUser(authUser) && (
+                <AdminGlobalWallpaperPanel
+                  onToast={(msg) => {
+                    setSaveToast(msg);
+                    setTimeout(() => setSaveToast(null), 4500);
+                  }}
+                />
               )}
             </div>
           )}

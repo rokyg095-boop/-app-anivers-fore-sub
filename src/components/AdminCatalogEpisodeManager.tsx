@@ -20,6 +20,8 @@ import {
   Sparkles,
   Play,
   Loader2,
+  Magnet,
+  HardDrive,
 } from 'lucide-react';
 import { DubEpisode, DubSeason, DubSeries } from '../data/mockData.ts';
 import {
@@ -621,6 +623,69 @@ interface AdminEpisodeListManagerProps {
   onShowToast: (msg: string) => void;
 }
 
+interface TorrentFileItem {
+  index: number;
+  name: string;
+  size: number;
+  episodeNumber?: number | null;
+}
+
+interface TorrentMatchRow {
+  episodeId: string;
+  episodeNumber: number;
+  episodeTitle: string;
+  existingDriveUrl: string;
+  fileIndex: number | null;
+  ignored: boolean;
+  autoMatched: boolean;
+}
+
+function extractTorrentInfoHash(magnet: string): string | null {
+  const trimmed = magnet.trim();
+  if (!trimmed.toLowerCase().startsWith('magnet:?')) return null;
+  const match = trimmed.match(/xt=urn:btih:([a-fA-F0-9]{40})(?:[&#\s]|$)/i);
+  return match ? match[1].toLowerCase() : null;
+}
+
+function extractEpisodeNumberFromFilename(fileName: string): number | null {
+  const base = fileName.replace(/\.[^.]+$/, '');
+  const cleaned = base
+    .replace(/\b(2160p|1080p|720p|480p|360p|x264|x265|h\.?264|h\.?265|hevc|av1|10bit|8bit|aac|flac|ac3|eac3|dts|bluray|bdrip|web-dl|webrip|hdr)\b/gi, ' ')
+    .replace(/\b(19|20)\d{2}\b/g, ' ');
+
+  const patterns: RegExp[] = [
+    /\bS\d{1,2}\s*E(\d{1,3})\b/i,
+    /\b\d{1,2}x(\d{1,3})\b/i,
+    /(?:الحلقة|حلقة|\bEP(?:ISODE)?\.?\s*)(\d{1,3})\b/i,
+    /\s-\s*(\d{1,3})(?:\b|\s|\[|\()/,
+    /\[(\d{1,3})\]/,
+    /\b(\d{1,3})\b/,
+  ];
+
+  for (const pat of patterns) {
+    const m = cleaned.match(pat);
+    if (m && m[1]) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n >= 1 && n <= 999) {
+        return n;
+      }
+    }
+  }
+  return null;
+}
+
+function formatTorrentBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '—';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${val.toFixed(val >= 100 || idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
 export const AdminEpisodeListManager: React.FC<AdminEpisodeListManagerProps> = ({
   selectedSeriesId,
   onChangeSeriesId,
@@ -681,6 +746,21 @@ export const AdminEpisodeListManager: React.FC<AdminEpisodeListManagerProps> = (
   const [fillingArchiveId, setFillingArchiveId] = useState<string | null>(null);
   const [archiveFillProgress, setArchiveFillProgress] = useState<{ done: number; total: number } | null>(null);
 
+  // Magnet / Torrent season import state
+  const [showMagnetImport, setShowMagnetImport] = useState<boolean>(false);
+  const [magnetInput, setMagnetInput] = useState<string>('');
+  const [magnetInfoHash, setMagnetInfoHash] = useState<string>('');
+  const [magnetFiles, setMagnetFiles] = useState<TorrentFileItem[]>([]);
+  const [magnetMatches, setMagnetMatches] = useState<TorrentMatchRow[]>([]);
+  const [magnetInspecting, setMagnetInspecting] = useState<boolean>(false);
+  const [magnetSaving, setMagnetSaving] = useState<boolean>(false);
+  const [magnetRemovingCache, setMagnetRemovingCache] = useState<boolean>(false);
+  const [magnetOverwriteDrive, setMagnetOverwriteDrive] = useState<boolean>(false);
+  const [magnetStatusMsg, setMagnetStatusMsg] = useState<{
+    type: 'info' | 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   const seasons: DubSeason[] = series?.seasons || [];
   const activeSeason =
     seasons.find((s) => s.id === selectedSeasonId) || seasons[0] || null;
@@ -704,6 +784,13 @@ export const AdminEpisodeListManager: React.FC<AdminEpisodeListManagerProps> = (
     setShowAddForm(false);
     setShowArchiveFill(false);
     setArchiveFillResults([]);
+    setShowMagnetImport(false);
+    setMagnetInput('');
+    setMagnetInfoHash('');
+    setMagnetFiles([]);
+    setMagnetMatches([]);
+    setMagnetOverwriteDrive(false);
+    setMagnetStatusMsg(null);
     setTitleDirty(false);
     setErrorMsg(null);
   }, [series?.id, activeSeason?.id]);
@@ -1244,6 +1331,265 @@ export const AdminEpisodeListManager: React.FC<AdminEpisodeListManagerProps> = (
     }
   };
 
+  const handleInspectMagnetFiles = async () => {
+    const trimmed = magnetInput.trim();
+    const extractedHash = extractTorrentInfoHash(trimmed);
+    if (!extractedHash) {
+      setMagnetStatusMsg({
+        type: 'error',
+        text: 'يرجى لصق رابط Magnet صالح يبدأ بـ magnet:? ويحتوي على xt=urn:btih:... (40 حرفاً).',
+      });
+      return;
+    }
+
+    setMagnetInspecting(true);
+    setMagnetStatusMsg({
+      type: 'info',
+      text: 'جاري الاتصال بالسيرفر الخلفي وفحص ملفات الفيديو داخل التورنت...',
+    });
+
+    try {
+      const res = await fetch('/api/torrent-proxy/inspect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ magnet: trimmed }),
+      });
+      const data = await res.json().catch(() => null);
+
+      if (!res.ok || !data?.ok) {
+        setMagnetInfoHash(extractedHash);
+        setMagnetFiles([]);
+        setMagnetMatches([]);
+        setMagnetStatusMsg({
+          type: 'error',
+          text:
+            data?.error ||
+            'تعذر جلب قائمة الملفات من سيرفر التورنت الخلفي. تأكد من تشغيل السيرفر وضبط TORRENT_SERVER_URL.',
+        });
+        return;
+      }
+
+      const rawFiles: unknown[] = Array.isArray(data.files) ? data.files : [];
+      const normalizedFiles: TorrentFileItem[] = rawFiles
+        .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+        .map((f, i) => {
+          const name = String(f.name || `file-${i}`);
+          const idxNum = Number(f.index);
+          const index = Number.isInteger(idxNum) && idxNum >= 0 ? idxNum : i;
+          const sizeNum = Number(f.size);
+          const epFromServer =
+            typeof f.episodeNumber === 'number' && Number.isInteger(f.episodeNumber)
+              ? f.episodeNumber
+              : null;
+          return {
+            index,
+            name,
+            size: Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : 0,
+            episodeNumber: epFromServer ?? extractEpisodeNumberFromFilename(name),
+          };
+        })
+        .sort((a, b) => a.index - b.index);
+
+      if (normalizedFiles.length === 0) {
+        setMagnetInfoHash(data.infoHash || extractedHash);
+        setMagnetFiles([]);
+        setMagnetMatches([]);
+        setMagnetStatusMsg({
+          type: 'error',
+          text: 'لم يُعثر على ملفات فيديو داخل هذا التورنت.',
+        });
+        return;
+      }
+
+      const usedIndexes = new Set<number>();
+      const rows: TorrentMatchRow[] = draftEpisodes.map((ep) => {
+        const existingCfg = allSources[ep.id];
+        const existingDriveUrl = existingCfg?.driveLink || existingCfg?.videoUrl || ep.driveLink || '';
+        const matched = normalizedFiles.find(
+          (f) => !usedIndexes.has(f.index) && f.episodeNumber === ep.episodeNumber
+        );
+        if (matched) usedIndexes.add(matched.index);
+
+        return {
+          episodeId: ep.id,
+          episodeNumber: ep.episodeNumber,
+          episodeTitle: ep.title,
+          existingDriveUrl,
+          fileIndex: matched ? matched.index : null,
+          ignored: !matched,
+          autoMatched: Boolean(matched),
+        };
+      });
+
+      const autoMatchedCount = rows.filter((r) => r.autoMatched).length;
+      setMagnetInfoHash(String(data.infoHash || extractedHash).toLowerCase());
+      setMagnetFiles(normalizedFiles);
+      setMagnetMatches(rows);
+      setMagnetStatusMsg({
+        type: 'success',
+        text: `تم العثور على ${normalizedFiles.length} ملف فيديو ومطابقة ${autoMatchedCount} من أصل ${draftEpisodes.length} حلقة تلقائياً. يمكنك تعديل أي مطابقة قبل الحفظ.`,
+      });
+    } catch {
+      setMagnetStatusMsg({
+        type: 'error',
+        text: 'حدث خطأ أثناء الاتصال بالخادم الخلفي لفحص ملفات التورنت.',
+      });
+    } finally {
+      setMagnetInspecting(false);
+    }
+  };
+
+  const handleApplyMagnetMatches = async () => {
+    const trimmedMagnet = magnetInput.trim();
+    const infoHash = magnetInfoHash || extractTorrentInfoHash(trimmedMagnet) || '';
+    if (!infoHash) {
+      setMagnetStatusMsg({ type: 'error', text: 'لا يوجد infoHash صالح للحفظ.' });
+      return;
+    }
+
+    const activeRows = magnetMatches.filter((row) => !row.ignored && row.fileIndex !== null);
+    if (activeRows.length === 0) {
+      setMagnetStatusMsg({
+        type: 'error',
+        text: 'اختر ملف فيديو واحد على الأقل لحلقة غير متجاهلة قبل الحفظ.',
+      });
+      return;
+    }
+
+    setMagnetSaving(true);
+    setMagnetStatusMsg({
+      type: 'info',
+      text: `جاري حفظ ${activeRows.length} حلقة في Firebase ومزامنة الإعدادات مع السيرفر الخلفي...`,
+    });
+
+    try {
+      const batchEntries = activeRows.map((row) => {
+        const existingCfg = getCustomEpisodeSource(row.episodeId);
+        const keptDrive = magnetOverwriteDrive
+          ? ''
+          : existingCfg?.driveLink || row.existingDriveUrl || '';
+        const keptVideoUrl = magnetOverwriteDrive
+          ? ''
+          : existingCfg?.videoUrl || keptDrive || '';
+
+        return {
+          episodeId: row.episodeId,
+          config: {
+            driveLink: keptDrive,
+            videoUrl: keptVideoUrl,
+            accountLabel: existingCfg?.accountLabel || '',
+            backupDriveLinks: existingCfg?.backupDriveLinks || [],
+            subtitles: existingCfg?.subtitles?.length
+              ? existingCfg.subtitles
+              : DEFAULT_SUBTITLE_TRACKS,
+            infoHash,
+            fileIndex: row.fileIndex,
+          },
+        };
+      });
+
+      const batchRes = await saveCustomEpisodeSourcesBatch(batchEntries);
+      if (batchRes.cloudSavedCount === 0) {
+        setMagnetStatusMsg({
+          type: 'error',
+          text: formatCloudErrorMessage(
+            batchRes.cloudError,
+            'تعذر حفظ حقول التورنت في Firebase — تأكد من تسجيل الدخول بحساب المالك ونشر قواعد Firestore.'
+          ),
+        });
+        return;
+      }
+
+      let backendSyncedCount = 0;
+      let backendFailedCount = 0;
+      let lastBackendError = '';
+
+      for (const row of activeRows) {
+        const existingCfg = getCustomEpisodeSource(row.episodeId);
+        const driveUrlToSend = magnetOverwriteDrive
+          ? ''
+          : existingCfg?.driveLink || row.existingDriveUrl || '';
+
+        try {
+          const proxyRes = await fetch('/api/torrent-proxy/sources/add', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              episodeId: row.episodeId,
+              ...(driveUrlToSend ? { driveUrl: driveUrlToSend } : {}),
+              magnet: trimmedMagnet,
+              fileIndex: row.fileIndex,
+            }),
+          });
+          const proxyData = await proxyRes.json().catch(() => null);
+          if (proxyRes.ok && proxyData?.ok) {
+            backendSyncedCount += 1;
+          } else {
+            backendFailedCount += 1;
+            if (!lastBackendError && proxyData?.error) {
+              lastBackendError = String(proxyData.error);
+            }
+          }
+        } catch {
+          backendFailedCount += 1;
+          if (!lastBackendError) {
+            lastBackendError = 'تعذر الوصول إلى السيرفر الخلفي.';
+          }
+        }
+      }
+
+      if (backendFailedCount === 0) {
+        const msg = `تم حفظ ${batchRes.cloudSavedCount} حلقة في Firebase ومزامنة ${backendSyncedCount} حلقة مع سيرفر التورنت الخلفي بنجاح.`;
+        setMagnetStatusMsg({ type: 'success', text: msg });
+        onShowToast(msg);
+      } else {
+        const msg = `تم حفظ ${batchRes.cloudSavedCount} حلقة في Firebase، وتمت مزامنة ${backendSyncedCount} مع سيرفر التورنت (تعذر ${backendFailedCount}: ${lastBackendError}).`;
+        setMagnetStatusMsg({ type: 'info', text: msg });
+        onShowToast(`تم الحفظ في Firebase (${batchRes.cloudSavedCount} حلقة).`);
+      }
+    } catch (err) {
+      setMagnetStatusMsg({
+        type: 'error',
+        text: formatCloudErrorMessage(err, 'حدث خطأ أثناء حفظ مطابقة التورنت.'),
+      });
+    } finally {
+      setMagnetSaving(false);
+    }
+  };
+
+  const handleCleanupTorrentCache = async () => {
+    const infoHash = magnetInfoHash || extractTorrentInfoHash(magnetInput.trim()) || '';
+    if (!infoHash) {
+      setMagnetStatusMsg({ type: 'error', text: 'لا يوجد infoHash لتنظيف الكاش الخاص به.' });
+      return;
+    }
+
+    setMagnetRemovingCache(true);
+    try {
+      const res = await fetch(`/api/torrent-proxy/remove/${encodeURIComponent(infoHash)}`, {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        const msg = 'تم تنظيف الكاش المؤقت للتورنت من السيرفر الخلفي دون حذف روابط الحلقات.';
+        setMagnetStatusMsg({ type: 'success', text: msg });
+        onShowToast(msg);
+      } else {
+        setMagnetStatusMsg({
+          type: 'error',
+          text: data?.error || 'تعذر حذف الكاش المؤقت من السيرفر الخلفي.',
+        });
+      }
+    } catch {
+      setMagnetStatusMsg({
+        type: 'error',
+        text: 'تعذر الاتصال بالخادم لتنظيف الكاش المؤقت.',
+      });
+    } finally {
+      setMagnetRemovingCache(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       {/* Series & Season Picker */}
@@ -1375,6 +1721,21 @@ export const AdminEpisodeListManager: React.FC<AdminEpisodeListManagerProps> = (
               <Play className="w-3.5 h-3.5" />
             )}
             <span>تعبئة الفيديوهات من Archive.org</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={savingCloud || magnetSaving}
+            onClick={() => setShowMagnetImport((prev) => !prev)}
+            className={`px-3 py-1.5 rounded-lg text-[11px] font-black flex items-center gap-1.5 cursor-pointer border disabled:opacity-50 transition-colors ${
+              showMagnetImport
+                ? 'bg-indigo-600 text-white border-indigo-400'
+                : 'bg-indigo-600/20 hover:bg-indigo-600/35 text-indigo-300 border-indigo-500/40'
+            }`}
+            title="ربط موسم كامل عبر رابط Magnet واحد مع إبقاء Google Drive كمصدر بديل"
+          >
+            <Magnet className="w-3.5 h-3.5" />
+            <span>استيراد موسم من Torrent (Magnet)</span>
           </button>
 
           <button
@@ -1596,6 +1957,262 @@ export const AdminEpisodeListManager: React.FC<AdminEpisodeListManagerProps> = (
         </div>
       )}
 
+      {/* Torrent / Magnet Season Import Section */}
+      {showMagnetImport && (
+        <div className="p-4 rounded-2xl bg-neutral-950 border border-indigo-500/40 space-y-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Magnet className="w-4 h-4 text-indigo-400 shrink-0" />
+              <h4 className="text-xs sm:text-sm font-black text-indigo-200 truncate">
+                استيراد موسم من Torrent (Magnet) — {activeSeason.title}
+              </h4>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowMagnetImport(false)}
+              className="text-neutral-400 hover:text-white cursor-pointer shrink-0"
+              title="إغلاق"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="space-y-2">
+            <label className="text-[11px] font-bold text-neutral-300 block">
+              الصق رابط Magnet للموسم الكامل:
+            </label>
+            <textarea
+              rows={2}
+              value={magnetInput}
+              onChange={(e) => {
+                setMagnetInput(e.target.value);
+                const h = extractTorrentInfoHash(e.target.value);
+                setMagnetInfoHash(h || '');
+              }}
+              placeholder="magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=..."
+              dir="ltr"
+              className="w-full bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-2 text-xs font-mono text-white placeholder:text-neutral-600 focus:outline-none focus:border-indigo-400 resize-y"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[10px] font-mono text-neutral-400" dir="ltr">
+                {magnetInfoHash ? `infoHash: ${magnetInfoHash}` : 'infoHash: —'}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={magnetInspecting || magnetSaving || !magnetInput.trim()}
+                  onClick={() => void handleInspectMagnetFiles()}
+                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  {magnetInspecting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Search className="w-3.5 h-3.5" />
+                  )}
+                  <span>{magnetInspecting ? 'جاري الفحص...' : 'فحص الملفات'}</span>
+                </button>
+
+                {magnetInfoHash && (
+                  <button
+                    type="button"
+                    disabled={magnetRemovingCache || magnetSaving}
+                    onClick={() => void handleCleanupTorrentCache()}
+                    className="px-3 py-1.5 rounded-lg bg-neutral-900 hover:bg-rose-950/70 text-rose-300 border border-rose-500/30 font-bold text-[11px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    title="حذف ملفات الكاش المؤقت من السيرفر عبر DELETE /api/remove/:infoHash"
+                  >
+                    {magnetRemovingCache ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Trash2 className="w-3 h-3" />
+                    )}
+                    <span>تنظيف الكاش المؤقت</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {magnetStatusMsg && (
+            <div
+              className={`p-2.5 rounded-xl border text-xs font-bold flex items-start gap-2 ${
+                magnetStatusMsg.type === 'success'
+                  ? 'bg-emerald-950/60 border-emerald-500/40 text-emerald-200'
+                  : magnetStatusMsg.type === 'error'
+                  ? 'bg-rose-950/60 border-rose-500/40 text-rose-200'
+                  : 'bg-indigo-950/60 border-indigo-500/40 text-indigo-200'
+              }`}
+            >
+              {magnetStatusMsg.type === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              ) : magnetStatusMsg.type === 'error' ? (
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              ) : (
+                <Loader2 className={`w-4 h-4 text-indigo-400 shrink-0 mt-0.5 ${magnetInspecting || magnetSaving ? 'animate-spin' : ''}`} />
+              )}
+              <span>{magnetStatusMsg.text}</span>
+            </div>
+          )}
+
+          {/* Preview & Manual Mapping Table */}
+          {magnetMatches.length > 0 && magnetFiles.length > 0 && (
+            <div className="space-y-3">
+              <div className="overflow-x-auto rounded-xl border border-neutral-800">
+                <table className="w-full text-right text-[11px]">
+                  <thead className="bg-neutral-900 text-neutral-300 border-b border-neutral-800">
+                    <tr>
+                      <th className="px-3 py-2 font-black whitespace-nowrap">الحلقة</th>
+                      <th className="px-3 py-2 font-black whitespace-nowrap">Google Drive الحالي</th>
+                      <th className="px-3 py-2 font-black min-w-[260px]">
+                        ملف الفيديو المطابق (fileIndex)
+                      </th>
+                      <th className="px-3 py-2 font-black text-center whitespace-nowrap">تجاهل</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-neutral-850 bg-neutral-950">
+                    {magnetMatches.map((row) => (
+                      <tr
+                        key={row.episodeId}
+                        className={row.ignored ? 'opacity-55 bg-neutral-900/30' : 'hover:bg-neutral-900/40'}
+                      >
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <span className="font-mono font-black text-rose-400 ml-1.5">
+                            #{row.episodeNumber}
+                          </span>
+                          <span className="text-neutral-200 font-bold">{row.episodeTitle}</span>
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          {row.existingDriveUrl ? (
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[10px] font-bold ${
+                                magnetOverwriteDrive
+                                  ? 'bg-rose-500/15 text-rose-300 border-rose-500/30 line-through'
+                                  : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              }`}
+                            >
+                              <Cloud className="w-3 h-3" />
+                              <span>
+                                {magnetOverwriteDrive ? 'سيُستبدل' : 'محفوظ كـ Fallback'}
+                              </span>
+                            </span>
+                          ) : (
+                            <span className="text-[10px] text-neutral-500">غير مربوط</span>
+                          )}
+                        </td>
+                        <td className="px-3 py-2">
+                          <select
+                            value={row.fileIndex === null ? '' : String(row.fileIndex)}
+                            onChange={(e) => {
+                              const rawVal = e.target.value;
+                              const nextIdx = rawVal === '' ? null : Number(rawVal);
+                              setMagnetMatches((prev) =>
+                                prev.map((item) =>
+                                  item.episodeId === row.episodeId
+                                    ? {
+                                        ...item,
+                                        fileIndex: nextIdx,
+                                        ignored: nextIdx === null,
+                                        autoMatched: false,
+                                      }
+                                    : item
+                                )
+                              );
+                            }}
+                            dir="ltr"
+                            className="w-full bg-neutral-900 border border-neutral-700 rounded-lg px-2 py-1.5 text-[11px] font-mono text-white focus:outline-none focus:border-indigo-400 cursor-pointer"
+                          >
+                            <option value="">— بدون ربط / تجاهل —</option>
+                            {magnetFiles.map((file) => (
+                              <option key={file.index} value={String(file.index)}>
+                                [{file.index}] {file.name} ({formatTorrentBytes(file.size)})
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                        <td className="px-3 py-2 text-center">
+                          <input
+                            type="checkbox"
+                            checked={row.ignored}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setMagnetMatches((prev) =>
+                                prev.map((item) =>
+                                  item.episodeId === row.episodeId
+                                    ? { ...item, ignored: checked }
+                                    : item
+                                )
+                              );
+                            }}
+                            className="w-4 h-4 accent-indigo-500 cursor-pointer"
+                            title="تجاهل هذه الحلقة أثناء الحفظ"
+                          />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-neutral-900/70 border border-neutral-800 text-[11px] text-neutral-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={magnetOverwriteDrive}
+                  onChange={(e) => setMagnetOverwriteDrive(e.target.checked)}
+                  className="w-4 h-4 mt-0.5 accent-rose-500 cursor-pointer shrink-0"
+                />
+                <span>
+                  <strong className="text-amber-300">خيار متقدم (معطّل افتراضياً):</strong>{' '}
+                  استبدال رابط Google Drive الحالي للحلقات المختارة. اتركه غير محدّد لإبقاء Google Drive كمصدر بديل تلقائي (Fallback) وعدم الكتابة فوقه.
+                </span>
+              </label>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-neutral-400 font-bold">
+                  الحلقات المحددة للحفظ:{' '}
+                  <strong className="text-indigo-300 font-mono">
+                    {magnetMatches.filter((r) => !r.ignored && r.fileIndex !== null).length}
+                  </strong>{' '}
+                  / {magnetMatches.length}
+                </span>
+                <button
+                  type="button"
+                  disabled={
+                    magnetSaving ||
+                    magnetMatches.filter((r) => !r.ignored && r.fileIndex !== null).length === 0
+                  }
+                  onClick={() => void handleApplyMagnetMatches()}
+                  className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer shadow"
+                >
+                  {magnetSaving ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {magnetSaving ? 'جاري الحفظ والمزامنة...' : 'تطبيق المطابقة وحفظ'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* On-demand chunk note & cache cleanup documentation */}
+          <div className="p-2.5 rounded-xl bg-neutral-900/60 border border-neutral-800 text-[11px] text-neutral-300 flex items-start gap-2">
+            <HardDrive className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
+            <span>
+              <strong>ملاحظة تقنية:</strong> يقوم السيرفر الخلفي بتحميل أجزاء الحلقة المطلوبة فقط عند المشاهدة (On-demand Range Streaming)، كما يدعم تنظيف الكاش المؤقت في أي وقت عبر{' '}
+              <code className="px-1.5 py-0.5 rounded bg-neutral-950 text-indigo-300 font-mono text-[10px]" dir="ltr">
+                DELETE /api/remove/:infoHash
+              </code>
+              . تتم المزامنة عبر وسيط الخادم باستخدام{' '}
+              <code className="px-1.5 py-0.5 rounded bg-neutral-950 text-indigo-300 font-mono text-[10px]" dir="ltr">
+                x-api-key
+              </code>{' '}
+              دون كشف <code className="font-mono text-[10px]" dir="ltr">ADMIN_API_KEY</code> في الواجهة.
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Add New Episode Form */}
       {showAddForm && (
         <form
@@ -1750,6 +2367,17 @@ export const AdminEpisodeListManager: React.FC<AdminEpisodeListManagerProps> = (
                           {allSources[ep.id]?.accountLabel?.includes('Archive.org')
                             ? 'فيديو Archive.org جاهز'
                             : 'مربوطة بدرايف'}
+                        </span>
+                      )}
+                      {allSources[ep.id]?.infoHash && (
+                        <span
+                          className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-mono"
+                          title={`infoHash: ${allSources[ep.id]?.infoHash}`}
+                        >
+                          Torrent
+                          {typeof allSources[ep.id]?.fileIndex === 'number'
+                            ? ` #${allSources[ep.id]?.fileIndex}`
+                            : ''}
                         </span>
                       )}
                     </div>

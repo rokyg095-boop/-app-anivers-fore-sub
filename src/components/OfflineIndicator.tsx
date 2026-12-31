@@ -23,7 +23,7 @@ export const OfflineIndicator: React.FC = () => {
 
   return (
     <div
-      className="fixed bottom-4 left-4 right-4 sm:right-auto z-50 flex items-center justify-center sm:justify-start gap-2 rounded-2xl bg-amber-600/95 backdrop-blur-md border border-amber-400/40 px-4 py-2.5 text-xs font-bold text-white shadow-2xl"
+      className="fixed bottom-20 lg:bottom-4 left-4 right-4 sm:right-auto z-50 flex items-center justify-center sm:justify-start gap-2 rounded-2xl glass-modal-panel px-4 py-2.5 text-xs font-bold text-white"
       dir="rtl"
       role="status"
     >

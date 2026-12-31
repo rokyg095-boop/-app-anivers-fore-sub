@@ -26,7 +26,9 @@ import {
   ChevronLeft,
   Loader2,
   Play,
+  Layers,
 } from 'lucide-react';
+import { AdminTmdbBatchImporter } from './AdminTmdbBatchImporter.tsx';
 import {
   CustomWorkCategory,
   CustomWorkRecord,
@@ -137,7 +139,7 @@ export const AdminCreateWorkModal: React.FC<AdminCreateWorkModalProps> = ({
   const [selectedTmdbMatch, setSelectedTmdbMatch] = useState<TmdbSearchResult | null>(null);
 
   // Multi-source API Bulk Grabber state
-  const [modalMode, setModalMode] = useState<'archive' | 'grab' | 'manual'>('archive');
+  const [modalMode, setModalMode] = useState<'archive' | 'grab' | 'tmdb-batch' | 'manual'>('archive');
   const [grabFeed, setGrabFeed] = useState<ApiDiscoverFeed>('popular');
   const [grabQuery, setGrabQuery] = useState<string>('');
   const [grabSubmittedQuery, setGrabSubmittedQuery] = useState<string>('');
@@ -191,6 +193,15 @@ export const AdminCreateWorkModal: React.FC<AdminCreateWorkModalProps> = ({
     window.addEventListener(CUSTOM_WORKS_UPDATED_EVENT, refreshList);
     return () => window.removeEventListener(CUSTOM_WORKS_UPDATED_EVENT, refreshList);
   }, [category, isOpen]);
+
+  useEffect(() => {
+    if (category !== 'movie' && grabFeed === 'animation') {
+      setGrabFeed('popular');
+      setGrabPage(1);
+    }
+    setSelectedGrabKeys([]);
+    setGrabPage(1);
+  }, [category, grabFeed]);
 
   useEffect(() => {
     if (!isOpen || modalMode !== 'grab') return;
@@ -959,22 +970,37 @@ export const AdminCreateWorkModal: React.FC<AdminCreateWorkModalProps> = ({
             })}
           </div>
 
-          {/* Mode Switcher: Archive.org Full Playable Videos vs Metadata Grabber vs Manual Form */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 bg-neutral-950 p-1 rounded-xl border border-neutral-800">
+          {/* Mode Switcher: Archive.org vs Metadata Grabber vs TMDB Batch Importer vs Manual Form */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-neutral-950 p-1 rounded-xl border border-neutral-800">
             <button
               type="button"
               onClick={() => {
                 setModalMode('archive');
                 setErrorMsg(null);
               }}
-              className={`py-2 px-3 rounded-lg text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+              className={`py-2 px-2.5 rounded-lg text-[11px] font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
                 modalMode === 'archive'
                   ? 'bg-emerald-600 text-white shadow'
                   : 'text-neutral-400 hover:text-white'
               }`}
             >
-              <Play className="w-4 h-4" />
-              <span>فيديوهات كاملة للتشغيل (Archive.org)</span>
+              <Play className="w-3.5 h-3.5 shrink-0" />
+              <span>Archive.org (MP4)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setModalMode('tmdb-batch');
+                setErrorMsg(null);
+              }}
+              className={`py-2 px-2.5 rounded-lg text-[11px] font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+                modalMode === 'tmdb-batch'
+                  ? 'bg-indigo-600 text-white shadow'
+                  : 'text-indigo-300 hover:text-white'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              <span>استيراد دفعة TMDB</span>
             </button>
             <button
               type="button"
@@ -982,14 +1008,14 @@ export const AdminCreateWorkModal: React.FC<AdminCreateWorkModalProps> = ({
                 setModalMode('grab');
                 setErrorMsg(null);
               }}
-              className={`py-2 px-3 rounded-lg text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+              className={`py-2 px-2.5 rounded-lg text-[11px] font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
                 modalMode === 'grab'
                   ? 'bg-sky-600 text-white shadow'
                   : 'text-neutral-400 hover:text-white'
               }`}
             >
-              <Download className="w-4 h-4" />
-              <span>جلب بيانات (TMDB · AniList · Kitsu)</span>
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span>تصفح TMDB / AniList</span>
             </button>
             <button
               type="button"
@@ -997,14 +1023,14 @@ export const AdminCreateWorkModal: React.FC<AdminCreateWorkModalProps> = ({
                 setModalMode('manual');
                 setErrorMsg(null);
               }}
-              className={`py-2 px-3 rounded-lg text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
+              className={`py-2 px-2.5 rounded-lg text-[11px] font-black flex items-center justify-center gap-1.5 cursor-pointer transition-all ${
                 modalMode === 'manual'
                   ? 'bg-neutral-800 text-white shadow'
                   : 'text-neutral-400 hover:text-white'
               }`}
             >
-              <Plus className="w-4 h-4" />
-              <span>{editingWorkId ? 'تعديل العمل المحدد' : 'إضافة يدوية / Drive'}</span>
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>{editingWorkId ? 'تعديل العمل' : 'إضافة يدوية / Drive'}</span>
             </button>
           </div>
 
@@ -1265,22 +1291,55 @@ export const AdminCreateWorkModal: React.FC<AdminCreateWorkModalProps> = ({
             </div>
           )}
 
+          {/* MODE: TMDB PROGRESSIVE BATCH IMPORTER (20 / 50 / Pasted tmdbIds) */}
+          {modalMode === 'tmdb-batch' && (
+            <AdminTmdbBatchImporter
+              category={category}
+              existingWorkIds={existingWorkIdsSet}
+              isOwnerVerified={isOwnerVerified}
+              onRequireLogin={() => void handleOwnerLogin()}
+              onBatchComplete={(lastSaved, importedCount) => {
+                if (lastSaved) {
+                  setSavedWork(lastSaved);
+                  setSavedWorkHasLink(false);
+                }
+                setBulkSuccessMsg(
+                  `تم استيراد ${importedCount} ${
+                    category === 'movie'
+                      ? 'فيلم'
+                      : category === 'anime'
+                      ? 'أنمي'
+                      : category === 'dubbed'
+                      ? 'عمل أنيميشن/كرتون'
+                      : 'مسلسل'
+                  } بنجاح في ${CATEGORY_INFO[category].label} مع ربط NexStream كأساسي وإبقاء Google Drive كاحتياطي!`
+                );
+              }}
+            />
+          )}
+
           {/* MODE 1: MULTI-SOURCE API CATALOG GRABBER */}
           {modalMode === 'grab' && (
             <div className="space-y-4">
-              <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-500/35 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <span>
-                  تنبيه: مصادر TMDB و AniList و Kitsu تجلب الأسماء والصور فقط بدون ملفات فيديو. للحصول على حلقات وأفلام بفيديو جاهز للتشغيل استعمل تبويب Archive.org.
+              <div className="p-3 rounded-xl bg-indigo-950/40 border border-indigo-500/35 text-indigo-100 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span className="leading-relaxed">
+                  الجلب مقيّد بقسم <strong>{CATEGORY_INFO[category].label}</strong> فقط
+                  {category === 'tv' && ' (يستبعد الأنمي الياباني تلقائياً)'}
+                  {category === 'anime' && ' (الأنمي الياباني: genre 16 + ja فقط)'}
+                  {category === 'dubbed' && ' (الأنيميشن والكرتون غير الياباني: genre 16 بدون ja)'}
+                  {category === 'movie' && ' (الأفلام فقط من مسارات /movie/*)'}
+                  {' '}— الأعمال المستوردة تُربط بـ <strong>NexStream</strong> كأساسي مع بقاء <strong>Google Drive</strong> كاحتياطي عند توفره.
                 </span>
                 <button
                   type="button"
                   onClick={() => {
-                    setModalMode('archive');
+                    setModalMode('tmdb-batch');
                     setErrorMsg(null);
                   }}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[11px] shrink-0 cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-black text-[11px] shrink-0 cursor-pointer flex items-center gap-1"
                 >
-                  الانتقال إلى Archive.org
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>استيراد دفعة 20 أو 50 من TMDB</span>
                 </button>
               </div>
 
@@ -1293,7 +1352,9 @@ export const AdminCreateWorkModal: React.FC<AdminCreateWorkModalProps> = ({
                       { id: 'trending', label: 'الرائج الآن', icon: <TrendingUp className="w-3.5 h-3.5" /> },
                       { id: 'top_rated', label: 'الأعلى تقييماً', icon: <Award className="w-3.5 h-3.5" /> },
                       { id: 'upcoming', label: 'جديد وقريباً', icon: <Sparkles className="w-3.5 h-3.5" /> },
-                      { id: 'animation', label: 'أنيميشن', icon: <Film className="w-3.5 h-3.5" /> },
+                      ...(category === 'movie'
+                        ? [{ id: 'animation' as ApiDiscoverFeed, label: 'أفلام أنيميشن', icon: <Film className="w-3.5 h-3.5" /> }]
+                        : []),
                     ] as Array<{ id: ApiDiscoverFeed; label: string; icon: React.ReactNode }>
                   ).map((f) => {
                     const active = !grabSubmittedQuery && grabFeed === f.id;

@@ -89,12 +89,30 @@ function readLocalJson<T>(key: string, fallback: T): T {
   }
 }
 
+const MAX_LOCAL_MIRROR_CHARS = 1_200_000;
+
 function writeLocalJson<T>(key: string, data: T): void {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(key, JSON.stringify(data));
+    const serialized = JSON.stringify(data);
+    if (serialized.length > MAX_LOCAL_MIRROR_CHARS) {
+      // Avoid starving browser localStorage quota; full dataset stays live in memory & Firestore.
+      localStorage.removeItem(key);
+      return;
+    }
+    localStorage.setItem(key, serialized);
   } catch (e) {
-    console.error(`Failed to mirror ${key} to localStorage:`, e);
+    const isQuota =
+      e instanceof DOMException &&
+      (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED');
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // ignore storage cleanup errors
+    }
+    if (!isQuota) {
+      console.warn(`Could not cache ${key} locally (cloud sync remains active):`, e);
+    }
   }
 }
 

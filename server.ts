@@ -95,6 +95,17 @@ function getComicVineApiKey(): string {
   return String(process.env.COMICVINE_API_KEY || '').trim();
 }
 
+// =========================================================================
+// NexStream Embed Player Configuration (Renewable every 30 days)
+// Change NEXSTREAM_API_KEY once a month in Settings -> Secrets (or .env).
+// No other code changes are required when renewing the key.
+// =========================================================================
+const NEXSTREAM_EMBED_ORIGIN = 'https://api.codespecters.com';
+
+function getNexstreamApiKey(): string {
+  return String(process.env.NEXSTREAM_API_KEY || '').trim();
+}
+
 async function fetchOmdbWorkAndSeason(opts: {
   imdbId?: string;
   title?: string;
@@ -593,6 +604,8 @@ interface EpisodeSourceRecord {
   accountLabel?: string;
   backupDriveLinks?: BackupDriveLinkRecord[];
   subtitles?: SubtitleTrackRecord[];
+  infoHash?: string;
+  fileIndex?: number | null;
   updatedAt?: string;
 }
 
@@ -1202,8 +1215,30 @@ async function startServer(): Promise<void> {
         releaseDate: string;
         voteAverage: number;
         genres: string[];
+        genreIds?: number[];
+        originalLanguage?: string;
         episodesCount?: number;
       }
+
+      const matchesStrictCategory = (
+        targetCat: string,
+        originalLanguage: string,
+        genreIds: number[]
+      ): boolean => {
+        const lang = originalLanguage.toLowerCase();
+        const isAnimation = genreIds.includes(16);
+        const isJapaneseAnime = isAnimation && lang === 'ja';
+        if (targetCat === 'tv') {
+          return !isJapaneseAnime;
+        }
+        if (targetCat === 'anime') {
+          return isJapaneseAnime;
+        }
+        if (targetCat === 'dubbed') {
+          return isAnimation && lang !== 'ja';
+        }
+        return true;
+      };
 
       const mapTmdbItems = (
         arItems: Record<string, unknown>[],
@@ -1239,10 +1274,16 @@ async function startServer(): Promise<void> {
               : Array.isArray(enItem?.genre_ids)
               ? (enItem?.genre_ids as number[])
               : [];
-            const genres = genreIds
-              .map((gid) => TMDB_GENRE_AR_MAP[Number(gid)])
+            const numericGenreIds = genreIds.map((gid) => Number(gid)).filter((n) => Number.isFinite(n));
+            const genres = numericGenreIds
+              .map((gid) => TMDB_GENRE_AR_MAP[gid])
               .filter((g): g is string => Boolean(g))
               .slice(0, 4);
+            const originalLanguage = String(
+              item.original_language || enItem?.original_language || ''
+            )
+              .trim()
+              .toLowerCase();
 
             return {
               externalId: String(id),
@@ -1263,6 +1304,8 @@ async function startServer(): Promise<void> {
               ),
               voteAverage: Number(Number(item.vote_average || enItem?.vote_average || 0).toFixed(1)),
               genres,
+              genreIds: numericGenreIds,
+              originalLanguage,
             };
           })
           .filter((x): x is NonNullable<typeof x> => Boolean(x));
@@ -1278,7 +1321,7 @@ async function startServer(): Promise<void> {
         };
 
         if (rawQuery) {
-          // If IMDb ID lookup (e.g. tt3896198), resolve via TMDB /find
+          // If IMDb ID lookup (e.g. tt3896198), resolve strictly for the selected section
           if (/^tt\d{5,}$/i.test(rawQuery)) {
             const findRes = await fetchTmdbJson<{
               movie_results?: Record<string, unknown>[];
@@ -1287,37 +1330,55 @@ async function startServer(): Promise<void> {
               external_source: 'imdb_id',
               language: 'ar',
             });
-            const foundMovies = mapTmdbItems(findRes?.movie_results || [], [], 'movie');
-            const foundTv = mapTmdbItems(findRes?.tv_results || [], [], 'tv');
-            return { items: [...foundMovies, ...foundTv], totalPages: 1 };
+            const rawMatches = isMovieCat
+              ? mapTmdbItems(findRes?.movie_results || [], [], 'movie')
+              : mapTmdbItems(findRes?.tv_results || [], [], 'tv');
+            const filteredMatches = rawMatches.filter((it) =>
+              matchesStrictCategory(category, it.originalLanguage || '', it.genreIds || [])
+            );
+            return { items: filteredMatches, totalPages: 1 };
           }
           endpoint = isMovieCat ? '/search/movie' : '/search/tv';
           extraParams.query = cleanTitleForTmdbSearch(rawQuery) || rawQuery;
-        } else if (feed === 'animation' || category === 'anime' || category === 'dubbed') {
-          endpoint = `/discover/${targetMediaType}`;
+        } else if (category === 'anime') {
+          // Anime section strictly uses /discover/tv with genre 16 + original language ja
+          endpoint = '/discover/tv';
           extraParams.with_genres = '16';
-          if (category === 'anime') {
-            extraParams.with_original_language = 'ja';
-          }
+          extraParams.with_original_language = 'ja';
           if (feed === 'top_rated') {
             extraParams.sort_by = 'vote_average.desc';
             extraParams['vote_count.gte'] = '120';
           } else if (feed === 'upcoming') {
-            extraParams.sort_by = isMovieCat
-              ? 'primary_release_date.desc'
-              : 'first_air_date.desc';
+            extraParams.sort_by = 'first_air_date.desc';
             extraParams['vote_count.gte'] = '10';
           } else {
             extraParams.sort_by = 'popularity.desc';
           }
+        } else if (category === 'dubbed') {
+          // Animation & Cartoon section strictly uses /discover/tv with genre 16 excluding ja
+          endpoint = '/discover/tv';
+          extraParams.with_genres = '16';
+          if (feed === 'top_rated') {
+            extraParams.sort_by = 'vote_average.desc';
+            extraParams['vote_count.gte'] = '120';
+          } else if (feed === 'upcoming') {
+            extraParams.sort_by = 'first_air_date.desc';
+            extraParams['vote_count.gte'] = '10';
+          } else {
+            extraParams.sort_by = 'popularity.desc';
+          }
+        } else if (category === 'movie' && feed === 'animation') {
+          endpoint = '/discover/movie';
+          extraParams.with_genres = '16';
+          extraParams.sort_by = 'popularity.desc';
         } else if (feed === 'trending') {
-          endpoint = `/trending/${targetMediaType}/week`;
+          endpoint = isMovieCat ? '/trending/movie/week' : '/trending/tv/week';
         } else if (feed === 'top_rated') {
-          endpoint = `/${targetMediaType}/top_rated`;
+          endpoint = isMovieCat ? '/movie/top_rated' : '/tv/top_rated';
         } else if (feed === 'upcoming') {
           endpoint = isMovieCat ? '/movie/upcoming' : '/tv/on_the_air';
         } else {
-          endpoint = `/${targetMediaType}/popular`;
+          endpoint = isMovieCat ? '/movie/popular' : '/tv/popular';
         }
 
         const [arRes, enRes] = await Promise.all([
@@ -1333,13 +1394,17 @@ async function startServer(): Promise<void> {
 
         const arList = arRes?.results?.length ? arRes.results : enRes?.results || [];
         const enList = enRes?.results || [];
-        const items = mapTmdbItems(arList, enList, targetMediaType);
+        const mapped = mapTmdbItems(arList, enList, targetMediaType);
+        const items = mapped.filter((it) =>
+          matchesStrictCategory(category, it.originalLanguage || '', it.genreIds || [])
+        );
         const totalPages = Math.min(20, Number(arRes?.total_pages || enRes?.total_pages || 1));
         return { items, totalPages };
       };
 
       const fetchAnilistDiscover = async (): Promise<DiscoverWorkItem[]> => {
-        if (category !== 'anime' && !rawQuery) return [];
+        // Strictly restrict AniList (Japanese anime) to the anime section only
+        if (category !== 'anime') return [];
         try {
           const gqlQuery = rawQuery
             ? `query ($search: String, $page: Int, $formatIn: [MediaFormat]) {
@@ -1423,7 +1488,8 @@ async function startServer(): Promise<void> {
       };
 
       const fetchKitsuDiscover = async (): Promise<DiscoverWorkItem[]> => {
-        if (category !== 'anime' && feed !== 'animation' && !rawQuery) return [];
+        // Strictly restrict Kitsu (Japanese anime) to the anime section only
+        if (category !== 'anime') return [];
         try {
           const offset = (page - 1) * 8;
           const kitsuUrl = rawQuery
@@ -2087,6 +2153,10 @@ async function startServer(): Promise<void> {
           genres: Array.isArray(base.genres)
             ? (base.genres as { name?: string }[]).map((g) => String(g.name || '')).filter(Boolean)
             : [],
+          genreIds: Array.isArray(base.genres)
+            ? (base.genres as { id?: number }[]).map((g) => Number(g.id)).filter((n) => Number.isFinite(n))
+            : [],
+          originalLanguage: String(base.original_language || enMovie?.original_language || '').trim().toLowerCase(),
           seasonsCount: 1,
           cast,
           sourcesUsed,
@@ -2365,6 +2435,10 @@ async function startServer(): Promise<void> {
         genres: Array.isArray(tvBase.genres)
           ? (tvBase.genres as { name?: string }[]).map((g) => String(g.name || '')).filter(Boolean)
           : [],
+        genreIds: Array.isArray(tvBase.genres)
+          ? (tvBase.genres as { id?: number }[]).map((g) => Number(g.id)).filter((n) => Number.isFinite(n))
+          : [],
+        originalLanguage: tvOrigLang,
         seasonsCount: Number(tvBase.number_of_seasons || enTv?.number_of_seasons || 1),
         cast,
         sourcesUsed,
@@ -2401,6 +2475,473 @@ async function startServer(): Promise<void> {
     } catch (err) {
       console.error('TMDB enrich error:', err);
       res.status(502).json({ ok: false, error: 'TMDB enrich failed' });
+    }
+  });
+
+  // =========================================================================
+  // Server-side proxy to standalone Node.js Torrent-to-HTTP Backend
+  // Keeps ADMIN_API_KEY strictly on the server (never exposed to browser).
+  // =========================================================================
+  const INFO_HASH_REGEX = /^[a-fA-F0-9]{40}$/;
+  const EPISODE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+  function getTorrentBackendConfig(): { baseUrl: string; apiKey: string } | null {
+    const rawUrl = (process.env.TORRENT_SERVER_URL || '').trim().replace(/\/+$/, '');
+    if (!rawUrl) return null;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      return {
+        baseUrl: `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, ''),
+        apiKey: (process.env.ADMIN_API_KEY || '').trim(),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  function extractHexInfoHashFromMagnet(magnet: string): string | null {
+    const trimmed = magnet.trim();
+    if (!trimmed.toLowerCase().startsWith('magnet:?')) return null;
+    const match = trimmed.match(/xt=urn:btih:([a-fA-F0-9]{40})(?:[&#\s]|$)/i);
+    return match ? match[1].toLowerCase() : null;
+  }
+
+  function isValidHttpOrHttpsUrl(raw: string): boolean {
+    try {
+      const parsed = new URL(raw);
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    } catch {
+      return false;
+    }
+  }
+
+  app.get('/api/torrent-proxy/status', (_req, res) => {
+    const cfg = getTorrentBackendConfig();
+    res.json({
+      ok: true,
+      configured: Boolean(cfg),
+      hasApiKey: Boolean(cfg?.apiKey),
+    });
+  });
+
+  app.get('/api/torrent-proxy/files', async (req, res) => {
+    const cfg = getTorrentBackendConfig();
+    if (!cfg) {
+      res.status(503).json({
+        ok: false,
+        code: 'TORRENT_BACKEND_NOT_CONFIGURED',
+        error: 'TORRENT_SERVER_URL غير مضبوط في متغيرات بيئة الخادم.',
+      });
+      return;
+    }
+
+    const rawHash = String(req.query.infoHash || '').trim().toLowerCase();
+    const rawMagnet = String(req.query.magnet || '').trim();
+    const infoHash = INFO_HASH_REGEX.test(rawHash)
+      ? rawHash
+      : extractHexInfoHashFromMagnet(rawMagnet);
+
+    if (!infoHash) {
+      res.status(400).json({
+        ok: false,
+        error: 'معرّف التورنت (infoHash) أو رابط magnet غير صالح (يجب أن يحتوي على btih من 40 حرفاً ست عشرياً).',
+      });
+      return;
+    }
+
+    try {
+      const targetUrl = new URL(`${cfg.baseUrl}/api/torrents/${encodeURIComponent(infoHash)}/files`);
+      if (rawMagnet && rawMagnet.toLowerCase().startsWith('magnet:?') && extractHexInfoHashFromMagnet(rawMagnet) === infoHash) {
+        targetUrl.searchParams.set('magnet', rawMagnet);
+      }
+
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (cfg.apiKey) headers['x-api-key'] = cfg.apiKey;
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 45000);
+      try {
+        const upstream = await fetch(targetUrl.toString(), {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        });
+        const data = await upstream.json().catch(() => null);
+        if (!upstream.ok) {
+          res.status(upstream.status).json(
+            data && typeof data === 'object'
+              ? data
+              : { ok: false, error: `Torrent backend returned HTTP ${upstream.status}` }
+          );
+          return;
+        }
+        res.json({
+          ok: true,
+          infoHash,
+          ...(data && typeof data === 'object' ? data : {}),
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch (err) {
+      const aborted = err instanceof Error && err.name === 'AbortError';
+      res.status(aborted ? 504 : 502).json({
+        ok: false,
+        error: aborted
+          ? 'انتهت مهلة انتظار بيانات التورنت من السيرفر الخلفي.'
+          : 'تعذر الاتصال بسيرفر التورنت الخلفي.',
+      });
+    }
+  });
+
+  app.post('/api/torrent-proxy/inspect', async (req, res) => {
+    const cfg = getTorrentBackendConfig();
+    if (!cfg) {
+      res.status(503).json({
+        ok: false,
+        code: 'TORRENT_BACKEND_NOT_CONFIGURED',
+        error: 'TORRENT_SERVER_URL غير مضبوط في متغيرات بيئة الخادم.',
+      });
+      return;
+    }
+
+    const magnet = String(req.body?.magnet || '').trim();
+    const infoHash = extractHexInfoHashFromMagnet(magnet);
+    if (!infoHash) {
+      res.status(400).json({
+        ok: false,
+        error: 'رابط Magnet غير صالح. تأكد من أنه يبدأ بـ magnet:? ويحتوي على xt=urn:btih:... (40 حرفاً).',
+      });
+      return;
+    }
+
+    try {
+      const targetUrl = new URL(`${cfg.baseUrl}/api/torrents/${encodeURIComponent(infoHash)}/files`);
+      targetUrl.searchParams.set('magnet', magnet);
+
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (cfg.apiKey) headers['x-api-key'] = cfg.apiKey;
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 45000);
+      try {
+        const upstream = await fetch(targetUrl.toString(), {
+          method: 'GET',
+          headers,
+          signal: controller.signal,
+        });
+        const data = await upstream.json().catch(() => null);
+        if (!upstream.ok) {
+          res.status(upstream.status).json(
+            data && typeof data === 'object'
+              ? data
+              : { ok: false, error: `Torrent backend returned HTTP ${upstream.status}` }
+          );
+          return;
+        }
+        res.json({
+          ok: true,
+          infoHash,
+          ...(data && typeof data === 'object' ? data : {}),
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch (err) {
+      const aborted = err instanceof Error && err.name === 'AbortError';
+      res.status(aborted ? 504 : 502).json({
+        ok: false,
+        error: aborted
+          ? 'انتهت مهلة انتظار بيانات التورنت من السيرفر الخلفي.'
+          : 'تعذر الاتصال بسيرفر التورنت الخلفي.',
+      });
+    }
+  });
+
+  app.post('/api/torrent-proxy/sources/add', async (req, res) => {
+    const cfg = getTorrentBackendConfig();
+    if (!cfg) {
+      res.status(503).json({
+        ok: false,
+        code: 'TORRENT_BACKEND_NOT_CONFIGURED',
+        error: 'TORRENT_SERVER_URL غير مضبوط في متغيرات بيئة الخادم.',
+      });
+      return;
+    }
+
+    const episodeId = String(req.body?.episodeId || '').trim();
+    const driveUrl = req.body?.driveUrl !== undefined ? String(req.body.driveUrl || '').trim() : '';
+    const magnet = req.body?.magnet !== undefined ? String(req.body.magnet || '').trim() : '';
+    const rawFileIndex = req.body?.fileIndex;
+
+    if (!EPISODE_ID_REGEX.test(episodeId)) {
+      res.status(400).json({ ok: false, error: 'معرّف الحلقة (episodeId) غير صالح.' });
+      return;
+    }
+    if (driveUrl && !isValidHttpOrHttpsUrl(driveUrl)) {
+      res.status(400).json({ ok: false, error: 'رابط driveUrl يجب أن يبدأ بـ http:// أو https://.' });
+      return;
+    }
+    if (magnet && !extractHexInfoHashFromMagnet(magnet)) {
+      res.status(400).json({ ok: false, error: 'رابط magnet غير صالح.' });
+      return;
+    }
+    if (!driveUrl && !magnet) {
+      res.status(400).json({ ok: false, error: 'يجب تمرير driveUrl أو magnet على الأقل.' });
+      return;
+    }
+
+    let fileIndex: number | null | undefined;
+    if (rawFileIndex !== undefined && rawFileIndex !== null && rawFileIndex !== '') {
+      const parsedIdx = Number(rawFileIndex);
+      if (!Number.isInteger(parsedIdx) || parsedIdx < 0 || parsedIdx > 5000) {
+        res.status(400).json({ ok: false, error: 'قيمة fileIndex غير صالحة.' });
+        return;
+      }
+      fileIndex = parsedIdx;
+    }
+
+    const payload: Record<string, unknown> = { episodeId };
+    if (driveUrl) payload.driveUrl = driveUrl;
+    if (magnet) payload.magnet = magnet;
+    if (fileIndex !== undefined) payload.fileIndex = fileIndex;
+
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      };
+      if (cfg.apiKey) headers['x-api-key'] = cfg.apiKey;
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
+      try {
+        const upstream = await fetch(`${cfg.baseUrl}/api/sources/add`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        const data = await upstream.json().catch(() => null);
+        if (!upstream.ok) {
+          res.status(upstream.status).json(
+            data && typeof data === 'object'
+              ? data
+              : { ok: false, error: `Torrent backend returned HTTP ${upstream.status}` }
+          );
+          return;
+        }
+        res.json({
+          ok: true,
+          ...(data && typeof data === 'object' ? data : {}),
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'تعذر إرسال البيانات إلى سيرفر التورنت الخلفي.',
+      });
+    }
+  });
+
+  app.delete('/api/torrent-proxy/remove/:infoHash', async (req, res) => {
+    const cfg = getTorrentBackendConfig();
+    if (!cfg) {
+      res.status(503).json({
+        ok: false,
+        code: 'TORRENT_BACKEND_NOT_CONFIGURED',
+        error: 'TORRENT_SERVER_URL غير مضبوط في متغيرات بيئة الخادم.',
+      });
+      return;
+    }
+
+    const infoHash = String(req.params.infoHash || '').trim().toLowerCase();
+    if (!INFO_HASH_REGEX.test(infoHash)) {
+      res.status(400).json({ ok: false, error: 'معرّف التورنت (infoHash) غير صالح.' });
+      return;
+    }
+
+    try {
+      const targetUrl = new URL(`${cfg.baseUrl}/api/remove/${encodeURIComponent(infoHash)}`);
+      if (String(req.query.removeFromDb || '') === 'true') {
+        targetUrl.searchParams.set('removeFromDb', 'true');
+      }
+
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (cfg.apiKey) headers['x-api-key'] = cfg.apiKey;
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
+      try {
+        const upstream = await fetch(targetUrl.toString(), {
+          method: 'DELETE',
+          headers,
+          signal: controller.signal,
+        });
+        const data = await upstream.json().catch(() => null);
+        if (!upstream.ok) {
+          res.status(upstream.status).json(
+            data && typeof data === 'object'
+              ? data
+              : { ok: false, error: `Torrent backend returned HTTP ${upstream.status}` }
+          );
+          return;
+        }
+        res.json({
+          ok: true,
+          ...(data && typeof data === 'object' ? data : {}),
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'تعذر حذف الكاش المؤقت من سيرفر التورنت الخلفي.',
+      });
+    }
+  });
+
+  // =========================================================================
+  // NexStream Embed Player Routes (Optional extra playback source)
+  // Keeps NEXSTREAM_API_KEY centralized in process.env for easy 30-day renewal.
+  // =========================================================================
+  app.get('/api/nexstream/status', (_req, res) => {
+    res.json({
+      ok: true,
+      configured: Boolean(getNexstreamApiKey()),
+    });
+  });
+
+  app.get('/api/nexstream/embed', async (req, res) => {
+    try {
+      const apiKey = getNexstreamApiKey();
+      if (!apiKey) {
+        res.status(503).json({
+          ok: false,
+          code: 'KEY_MISSING',
+          error:
+            'مفتاح NexStream غير مضبوط أو انتهت صلاحيته. يرجى تحديث المتغير NEXSTREAM_API_KEY في إعدادات الأسرار (Secrets) كل 30 يوماً.',
+        });
+        return;
+      }
+
+      const seriesId = String(req.query.seriesId || '').trim().slice(0, 128);
+      const category = String(req.query.category || '').trim().slice(0, 32);
+      const rawTitle = String(req.query.title || '').trim().slice(0, 200);
+      const rawOriginalTitle = String(req.query.originalTitle || '').trim().slice(0, 200);
+
+      const rawSeason = Number(req.query.season);
+      const season =
+        Number.isInteger(rawSeason) && rawSeason >= 1 && rawSeason <= 200 ? rawSeason : 1;
+      const rawEpisode = Number(req.query.episode);
+      const episode =
+        Number.isInteger(rawEpisode) && rawEpisode >= 1 && rawEpisode <= 2000 ? rawEpisode : 1;
+
+      const explicitTmdbId = Number(req.query.tmdbId || 0);
+      const explicitType =
+        req.query.mediaType === 'movie' || req.query.mediaType === 'tv'
+          ? (req.query.mediaType as 'tv' | 'movie')
+          : null;
+
+      let resolvedTmdbId =
+        Number.isInteger(explicitTmdbId) && explicitTmdbId > 0 ? explicitTmdbId : 0;
+      let resolvedMediaType: 'tv' | 'movie' =
+        explicitType || (category === 'movie' ? 'movie' : 'tv');
+
+      if (!resolvedTmdbId && seriesId) {
+        const importedMatch = seriesId.match(/^cw-(?:movie|tv|anime|dubbed)-tmdb-(\d+)$/i);
+        const savedMappings = readTmdbMappingsFromDisk();
+        const saved = savedMappings[seriesId];
+        if (saved?.tmdbId) {
+          resolvedTmdbId = saved.tmdbId;
+          resolvedMediaType = saved.mediaType;
+        } else if (importedMatch) {
+          resolvedTmdbId = Number(importedMatch[1]);
+          resolvedMediaType = seriesId.startsWith('cw-movie-') ? 'movie' : 'tv';
+        } else if (BUILTIN_TMDB_MAP[seriesId]) {
+          resolvedTmdbId = BUILTIN_TMDB_MAP[seriesId].tmdbId;
+          resolvedMediaType = BUILTIN_TMDB_MAP[seriesId].mediaType;
+        }
+      }
+
+      // Automatic TMDB lookup by title when no ID mapping exists yet
+      if (!resolvedTmdbId && getTmdbApiKey()) {
+        const candidates = [
+          cleanTitleForTmdbSearch(rawOriginalTitle),
+          cleanTitleForTmdbSearch(rawTitle),
+        ].filter(Boolean);
+
+        const searchTypes: Array<'tv' | 'movie'> =
+          resolvedMediaType === 'movie' ? ['movie', 'tv'] : ['tv', 'movie'];
+
+        outerSearch: for (const targetType of searchTypes) {
+          const searchEndpoint = targetType === 'movie' ? '/search/movie' : '/search/tv';
+          for (const q of candidates) {
+            const searchJson = await fetchTmdbJson<{ results?: Record<string, unknown>[] }>(
+              searchEndpoint,
+              { query: q, language: 'en-US', include_adult: 'false' }
+            );
+            const first = searchJson?.results?.[0];
+            if (first && Number.isInteger(Number(first.id)) && Number(first.id) > 0) {
+              resolvedTmdbId = Number(first.id);
+              resolvedMediaType = targetType;
+              if (seriesId && /^[a-zA-Z0-9_-]{1,128}$/.test(seriesId)) {
+                const mappings = readTmdbMappingsFromDisk();
+                mappings[seriesId] = {
+                  tmdbId: resolvedTmdbId,
+                  mediaType: resolvedMediaType,
+                  title: String(first.name || first.title || q),
+                  updatedAt: new Date().toISOString(),
+                };
+                writeTmdbMappingsToDisk(mappings);
+              }
+              break outerSearch;
+            }
+          }
+        }
+      }
+
+      if (!resolvedTmdbId || !Number.isInteger(resolvedTmdbId) || resolvedTmdbId <= 0) {
+        res.status(404).json({
+          ok: false,
+          code: 'TMDB_ID_NOT_FOUND',
+          error:
+            'تعذّر العثور على معرّف TMDB لهذا العمل تلقائياً. اربطه بـ TMDB من لوحة الأدمن أو استخدم Google Drive.',
+        });
+        return;
+      }
+
+      const embedPath =
+        resolvedMediaType === 'movie'
+          ? `/embed/movie/${resolvedTmdbId}`
+          : `/embed/tv/${resolvedTmdbId}/${season}/${episode}`;
+
+      const embedUrl = new URL(embedPath, NEXSTREAM_EMBED_ORIGIN);
+      embedUrl.searchParams.set('apikey', apiKey);
+
+      if (embedUrl.origin !== NEXSTREAM_EMBED_ORIGIN) {
+        res.status(500).json({ ok: false, error: 'Invalid NexStream embed origin.' });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        type: resolvedMediaType,
+        tmdbId: resolvedTmdbId,
+        season,
+        episode,
+        embedUrl: embedUrl.toString(),
+      });
+    } catch (err) {
+      console.error('NexStream embed error:', err instanceof Error ? err.message : 'unknown');
+      res.status(502).json({
+        ok: false,
+        error: 'تعذّر تجهيز رابط مشغّل NexStream حالياً. يرجى المحاولة لاحقاً أو التبديل إلى Google Drive.',
+      });
     }
   });
 

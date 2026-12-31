@@ -3,6 +3,10 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  updateProfile,
+  sendPasswordResetEmail,
   signOut,
   onAuthStateChanged,
   User,
@@ -116,6 +120,67 @@ export async function signInWithGoogleAdmin(): Promise<User> {
 
 export async function signOutAdmin(): Promise<void> {
   await signOut(auth);
+}
+
+export async function signInWithEmailAccount(
+  email: string,
+  password: string
+): Promise<User> {
+  const result = await signInWithEmailAndPassword(auth, email.trim(), password);
+  return result.user;
+}
+
+export async function signUpWithEmailAccount(
+  displayName: string,
+  email: string,
+  password: string
+): Promise<User> {
+  const result = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const cleanName = displayName.trim().slice(0, 60);
+  if (cleanName) {
+    try {
+      await updateProfile(result.user, { displayName: cleanName });
+    } catch {
+      // Non-fatal if profile update fails momentarily
+    }
+  }
+  return result.user;
+}
+
+export async function sendAccountPasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
+}
+
+export function formatFirebaseAuthError(error: unknown): string {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  switch (code) {
+    case 'auth/operation-not-allowed':
+      return 'تسجيل الدخول بالبريد وكلمة المرور غير مفعّل بعد في إعدادات Firebase Console. يمكنك المتابعة فوراً بحساب Google أو تفعيل Email/Password من Authentication → Sign-in method.';
+    case 'auth/email-already-in-use':
+      return 'هذا البريد الإلكتروني مسجّل بالفعل. جرّب تسجيل الدخول بدلاً من إنشاء حساب جديد.';
+    case 'auth/invalid-email':
+      return 'صيغة البريد الإلكتروني غير صحيحة.';
+    case 'auth/weak-password':
+      return 'كلمة المرور ضعيفة جداً. استخدم 6 أحرف على الأقل.';
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'البريد الإلكتروني أو كلمة المرور غير صحيحة.';
+    case 'auth/too-many-requests':
+      return 'تم تجاوز عدد المحاولات المسموح. يرجى الانتظار قليلاً ثم المحاولة مجدداً.';
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return 'تم إغلاق نافذة تسجيل الدخول بحساب Google قبل الإكمال.';
+    case 'auth/popup-blocked':
+      return 'قام المتصفح بحظر نافذة تسجيل الدخول. اسمح بالنوافذ المنبثقة ثم حاول مجدداً.';
+    case 'auth/network-request-failed':
+      return 'تعذّر الاتصال بالشبكة. تحقق من اتصالك بالإنترنت وحاول مرة أخرى.';
+    default:
+      return 'تعذّر إتمام العملية حالياً. جرّب المتابعة بحساب Google أو أعد المحاولة.';
+  }
 }
 
 export function subscribeAuthState(

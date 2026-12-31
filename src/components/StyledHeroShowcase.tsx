@@ -11,21 +11,31 @@ import {
   Heart,
 } from 'lucide-react';
 import { Comic, DubEpisode, DubSeries } from '../data/mockData.ts';
-import { getCustomEpisodeSource } from '../utils/videoSource.ts';
+import { isEpisodeAvailableForWatch } from '../config/nexstream.ts';
 import { useFavorites } from '../utils/favorites.ts';
 import { SiteStyleId } from '../utils/siteStyle.ts';
 import { HeroSection } from './HeroSection.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
+import { WatchHistoryItem } from '../utils/watchHistory.ts';
+
+import { HomeFilterId } from './Navbar.tsx';
 
 interface StyledHeroShowcaseProps {
   styleId: SiteStyleId;
   featuredWorks: DubSeries[];
+  allWorks?: DubSeries[];
   comics: Comic[];
+  watchHistory?: WatchHistoryItem[];
+  activeHomeFilter?: HomeFilterId;
+  onSelectHomeFilter?: (filter: HomeFilterId) => void;
   onSelectMedia: (series: DubSeries) => void;
   onPlayMedia: (episode: DubEpisode, series: DubSeries) => void;
   onSelectComic: (comic: Comic) => void;
   onReadComic: (comic: Comic) => void;
   onOpenSearch: () => void;
+  onResumeHistory?: (item: WatchHistoryItem) => void;
+  onSeeAllSuggestions?: () => void;
+  onStartWatchParty?: (episode: DubEpisode, series: DubSeries, seasonNum: number) => void;
 }
 
 function getFirstPlayableEpisode(series: DubSeries): DubEpisode | undefined {
@@ -34,13 +44,13 @@ function getFirstPlayableEpisode(series: DubSeries): DubEpisode | undefined {
       ? series.episodes
       : series.seasons?.[0]?.episodes || [];
   return (
-    list.find(
-      (ep) =>
-        !ep.isComingSoon ||
-        Boolean(
-          getCustomEpisodeSource(ep.id)?.driveLink ||
-            getCustomEpisodeSource(ep.id)?.videoUrl
-        )
+    list.find((ep) =>
+      isEpisodeAvailableForWatch(
+        ep,
+        series,
+        series.tmdbId,
+        series.seasons?.[0]?.seasonNumber || 1
+      )
     ) || list[0]
   );
 }
@@ -58,12 +68,19 @@ function getCategoryLabel(series: DubSeries): string {
 export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
   styleId,
   featuredWorks,
+  allWorks,
   comics,
+  watchHistory,
+  activeHomeFilter,
+  onSelectHomeFilter,
   onSelectMedia,
   onPlayMedia,
   onSelectComic,
   onReadComic,
   onOpenSearch,
+  onResumeHistory,
+  onSeeAllSuggestions,
+  onStartWatchParty,
 }) => {
   const { isFavorite, toggleFavorite } = useFavorites();
   const [activeIdx, setActiveIdx] = useState<number>(0);
@@ -94,11 +111,18 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
     return (
       <HeroSection
         featuredWorks={featuredWorks}
+        allWorks={allWorks}
         comics={comics}
+        watchHistory={watchHistory}
+        activeHomeFilter={activeHomeFilter}
+        onSelectHomeFilter={onSelectHomeFilter}
         onSelectMedia={onSelectMedia}
         onPlayMedia={onPlayMedia}
         onSelectComic={onSelectComic}
         onReadComic={onReadComic}
+        onResumeHistory={onResumeHistory}
+        onSeeAllSuggestions={onSeeAllSuggestions}
+        onStartWatchParty={onStartWatchParty}
       />
     );
   }
@@ -128,41 +152,40 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
   if (styleId === 'spiderverse-stage') {
     const previewStrip = orderedWorks.slice(0, 6);
     return (
-      <section className="relative w-full overflow-hidden bg-[#080614] border-b border-rose-500/20">
-        {/* Deep Night City Atmosphere + Crimson Radial Aura */}
+      <section className="relative w-full overflow-hidden border-b border-white/25 pt-16 lg:pt-20">
+        {/* Light Transparent Atmosphere */}
         <div className="absolute inset-0 pointer-events-none overflow-hidden">
           <img
             src={artSrc}
             alt=""
             aria-hidden="true"
-            className="w-full h-full object-cover scale-125 blur-3xl opacity-45 saturate-150 transition-all duration-700"
+            className="w-full h-full object-cover scale-105 opacity-25 brightness-110 saturate-125 transition-all duration-700"
             referrerPolicy="no-referrer"
           />
-          <div className="absolute inset-0 bg-[radial-gradient(circle_at_28%_45%,rgba(225,29,72,0.38),transparent_48%),radial-gradient(circle_at_75%_30%,rgba(79,70,229,0.28),transparent_55%)]" />
-          <div className="absolute inset-0 bg-gradient-to-t from-[#080614] via-[#080614]/45 to-[#080614]/70" />
+          <div className="absolute inset-0 bg-gradient-to-t from-sky-950/35 via-transparent to-sky-950/15" />
         </div>
 
         <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8 sm:pt-12 pb-8 space-y-8">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
             {/* Right: Dramatic Display Typography & Actions */}
             <div className="lg:col-span-7 text-right space-y-4 order-2 lg:order-1">
-              <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm text-rose-200/90 font-bold">
-                <span>{getCategoryLabel(activeWork)}</span>
+              <div className="flex flex-wrap items-center gap-2 text-xs sm:text-sm text-sky-100 font-bold">
+                <span className="whitespace-nowrap shrink-0">{getCategoryLabel(activeWork)}</span>
                 <span aria-hidden="true">·</span>
-                <span className="text-emerald-300 tabular-nums">★ {activeWork.rating}</span>
+                <span className="text-white tabular-nums whitespace-nowrap shrink-0">★ {activeWork.rating}</span>
                 <span aria-hidden="true">·</span>
-                <span className="text-white/80 tabular-nums">
+                <span className="text-white/90 tabular-nums whitespace-nowrap shrink-0">
                   {activeWork.seasons.length}{' '}
                   {activeWork.seasons.length === 1 ? 'موسم' : 'مواسم'} · {activeWork.episodesCount}{' '}
                   حلقة
                 </span>
               </div>
 
-              <h1 className="text-3xl sm:text-5xl lg:text-6xl font-black text-white tracking-tight leading-[1.12] [text-wrap:balance] drop-shadow-[0_6px_28px_rgba(225,29,72,0.35)]">
+              <h1 className="text-3xl sm:text-5xl lg:text-6xl font-black text-white tracking-tight leading-[1.12] [text-wrap:balance] drop-shadow-sm">
                 {activeWork.title}
               </h1>
 
-              <p className="text-sm sm:text-base text-white/80 leading-relaxed max-w-xl line-clamp-3">
+              <p className="text-sm sm:text-base text-white/90 leading-relaxed max-w-xl line-clamp-3">
                 {activeWork.synopsis}
               </p>
 
@@ -170,28 +193,28 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                 <button
                   type="button"
                   onClick={handlePlayActive}
-                  className="min-h-[46px] px-7 py-2.5 rounded-full bg-rose-600 hover:bg-rose-500 text-white font-black text-sm shadow-xl shadow-rose-950/60 flex items-center gap-2 cursor-pointer transition-all active:scale-95"
+                  className="min-h-[46px] px-7 py-2.5 rounded-full bg-white hover:bg-blue-50 text-[#1b3268] font-black text-sm shadow-sm flex items-center gap-2 cursor-pointer transition-all active:scale-95 whitespace-nowrap shrink-0"
                 >
-                  <Play className="w-4 h-4 fill-white" />
+                  <Play className="w-4 h-4 fill-[#1b3268]" />
                   <span>مشاهدة الآن</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => onSelectMedia(activeWork)}
-                  className="min-h-[46px] px-5 py-2.5 rounded-full bg-white/10 hover:bg-white/20 border border-white/25 backdrop-blur-md text-white font-bold text-sm flex items-center gap-2 cursor-pointer transition-colors"
+                  className="min-h-[46px] px-5 py-2.5 rounded-full glass-pill glass-pill-hover text-white font-bold text-sm flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0"
                 >
-                  <Info className="w-4 h-4 text-rose-300" />
+                  <Info className="w-4 h-4 text-sky-100" />
                   <span>التفاصيل والمواسم</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => toggleFavorite(activeWork.id)}
-                  className={`min-h-[46px] min-w-[46px] rounded-full border backdrop-blur-md flex items-center justify-center cursor-pointer transition-colors ${
+                  className={`min-h-[46px] min-w-[46px] rounded-full border backdrop-blur-md flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
                     activeFav
-                      ? 'bg-rose-500/35 border-rose-300 text-white'
-                      : 'bg-white/10 hover:bg-white/20 border-white/25 text-white'
+                      ? 'bg-white border-white text-[#2e58b8]'
+                      : 'glass-pill glass-pill-hover text-white'
                   }`}
                   aria-label="المفضلة"
                 >
@@ -200,7 +223,7 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
               </div>
             </div>
 
-            {/* Left: Floating Dynamic Focal Poster with Crimson Ring Halo */}
+            {/* Left: Floating Dynamic Focal Poster with Frosted Blue Ring Halo */}
             <div className="lg:col-span-5 flex items-center justify-center order-1 lg:order-2">
               <div
                 onClick={() => onSelectMedia(activeWork)}
@@ -208,31 +231,31 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
               >
                 <div
                   aria-hidden="true"
-                  className="absolute -inset-4 rounded-[2rem] border-4 border-rose-500/60 blur-[1px] rotate-6 group-hover:rotate-3 transition-transform duration-500"
+                  className="absolute -inset-4 rounded-[2rem] border-2 border-white/45 rotate-6 group-hover:rotate-3 transition-transform duration-500"
                 />
                 <div
                   aria-hidden="true"
-                  className="absolute -inset-6 rounded-full bg-rose-600/30 blur-2xl"
+                  className="absolute -inset-6 rounded-full bg-sky-300/20 blur-2xl"
                 />
-                <div className="relative w-full h-full rounded-3xl overflow-hidden border-2 border-white/25 shadow-[0_24px_60px_rgba(0,0,0,0.85)] -rotate-2 group-hover:rotate-0 transition-transform duration-300">
+                <div className="relative w-full h-full rounded-3xl overflow-hidden border-2 border-white/55 shadow-[0_24px_60px_rgba(14,42,106,0.35)] -rotate-2 group-hover:rotate-0 transition-transform duration-300">
                   <img
                     src={artSrc}
                     alt={activeWork.title}
                     className="w-full h-full object-cover"
                     referrerPolicy="no-referrer"
                   />
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#162b63]/65 via-transparent to-transparent" />
                 </div>
               </div>
             </div>
           </div>
 
-          {/* Bottom Trailer/Scene Switcher Strip with Circular Crimson Arrows */}
-          <div className="pt-4 border-t border-white/10 flex items-center gap-3">
+          {/* Bottom Trailer/Scene Switcher Strip with White Glass Arrows */}
+          <div className="pt-4 border-t border-white/25 flex items-center gap-3">
             <button
               type="button"
               onClick={() => setActiveIdx((p) => p - 1)}
-              className="w-10 h-10 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center shadow-lg cursor-pointer shrink-0 transition-transform active:scale-95"
+              className="w-10 h-10 rounded-full bg-white/95 hover:bg-white text-[#2e58b8] flex items-center justify-center shadow-sm cursor-pointer shrink-0 transition-transform active:scale-95"
               aria-label="العمل السابق"
             >
               <ChevronRight className="w-5 h-5" />
@@ -248,8 +271,8 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                     onClick={() => setActiveIdx(i)}
                     className={`group relative w-40 sm:w-48 aspect-video rounded-xl overflow-hidden border shrink-0 cursor-pointer transition-all ${
                       selected
-                        ? 'border-rose-400 ring-2 ring-rose-500/50 scale-[1.02]'
-                        : 'border-white/15 hover:border-white/45 opacity-75 hover:opacity-100'
+                        ? 'border-white ring-2 ring-white/55 scale-[1.02]'
+                        : 'border-white/30 hover:border-white/70 opacity-80 hover:opacity-100'
                     }`}
                   >
                     <img
@@ -258,10 +281,10 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                       referrerPolicy="no-referrer"
                     />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-transparent" />
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#162b63]/80 via-[#162b63]/18 to-transparent" />
                     <span className="absolute inset-0 flex items-center justify-center">
-                      <span className="w-8 h-8 rounded-full bg-rose-600/85 text-white flex items-center justify-center shadow-md">
-                        <Play className="w-3.5 h-3.5 fill-white translate-x-[1px]" />
+                      <span className="w-8 h-8 rounded-full bg-white/90 text-[#2e58b8] flex items-center justify-center shadow-sm">
+                        <Play className="w-3.5 h-3.5 fill-[#2e58b8] translate-x-[1px]" />
                       </span>
                     </span>
                     <div className="absolute inset-x-0 bottom-0 p-2 text-right">
@@ -277,7 +300,7 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
             <button
               type="button"
               onClick={() => setActiveIdx((p) => p + 1)}
-              className="w-10 h-10 rounded-full bg-rose-600 hover:bg-rose-500 text-white flex items-center justify-center shadow-lg cursor-pointer shrink-0 transition-transform active:scale-95"
+              className="w-10 h-10 rounded-full bg-white/95 hover:bg-white text-[#2e58b8] flex items-center justify-center shadow-sm cursor-pointer shrink-0 transition-transform active:scale-95"
               aria-label="العمل التالي"
             >
               <ChevronLeft className="w-5 h-5" />
@@ -296,7 +319,7 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
     const continueWatchingWorks = orderedWorks.slice(0, 6);
 
     return (
-      <section className="relative w-full overflow-hidden bg-[#0a0b10] border-b border-white/10 py-8 sm:py-10">
+      <section className="relative w-full overflow-hidden border-b border-white/25 pt-20 lg:pt-24 pb-10">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
           {/* 3D Perspective Showcase Row: Wing Cards Flanking Prominent Center Card */}
           <div
@@ -380,7 +403,7 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                 return (
                   <div
                     key={`center-${work.id}`}
-                    className="relative z-30 w-64 sm:w-72 md:w-80 aspect-[3/4] rounded-2xl overflow-hidden border-2 border-white/30 shadow-[0_28px_70px_rgba(0,0,0,0.9)] shrink-0 bg-neutral-900"
+                    className="relative z-30 w-64 sm:w-72 md:w-80 aspect-[3/4] rounded-[24px] overflow-hidden border-2 border-white/60 shadow-[0_24px_60px_rgba(14,42,106,0.38)] shrink-0 glass-card-surface"
                     dir="rtl"
                   >
                     <img
@@ -390,21 +413,21 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                       className="w-full h-full object-cover cursor-pointer"
                       referrerPolicy="no-referrer"
                     />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black via-black/45 to-black/15 pointer-events-none" />
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#142d6e]/88 via-[#1f4496]/30 to-transparent pointer-events-none" />
 
                     {/* Top Rating & Duration Row */}
                     <div className="absolute top-3 inset-x-3 flex items-center justify-between text-[11px] font-bold">
-                      <span className="px-2 py-0.5 rounded bg-amber-400 text-neutral-950 font-black tabular-nums">
+                      <span className="px-2 py-0.5 rounded-full bg-white/95 text-[#2e58b8] font-black tabular-nums whitespace-nowrap shrink-0">
                         ★ {work.rating}
                       </span>
-                      <span className="text-white/85 drop-shadow">
+                      <span className="text-white/95 drop-shadow whitespace-nowrap shrink-0">
                         {work.seasons.length} مواسم · {work.episodesCount} حلقة
                       </span>
                     </div>
 
-                    {/* Centered Bottom Title + Crimson Watch & Yellow Add-List Buttons */}
+                    {/* Centered Bottom Title + Harmonized Blue Glass & White Buttons */}
                     <div className="absolute inset-x-0 bottom-0 p-4 text-center space-y-2.5">
-                      <div className="text-[11px] text-rose-300 font-bold">
+                      <div className="text-[11px] text-sky-100 font-bold">
                         {getCategoryLabel(work)}
                       </div>
                       <h1 className="text-xl sm:text-2xl font-black text-white leading-tight line-clamp-2 drop-shadow">
@@ -415,16 +438,16 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                         <button
                           type="button"
                           onClick={handlePlayActive}
-                          className="min-h-[40px] px-4 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer shadow-lg transition-colors"
+                          className="min-h-[40px] px-4 py-1.5 rounded-full bg-white hover:bg-blue-50 text-[#1b3268] font-black text-xs flex items-center gap-1.5 cursor-pointer shadow-sm transition-colors whitespace-nowrap shrink-0"
                         >
-                          <Play className="w-3.5 h-3.5 fill-white" />
+                          <Play className="w-3.5 h-3.5 fill-[#1b3268]" />
                           <span>مشاهدة</span>
                         </button>
 
                         <button
                           type="button"
                           onClick={() => toggleFavorite(work.id)}
-                          className="min-h-[40px] px-4 py-1.5 rounded-lg bg-amber-400 hover:bg-amber-300 text-neutral-950 font-black text-xs flex items-center gap-1.5 cursor-pointer shadow-lg transition-colors"
+                          className="min-h-[40px] px-4 py-1.5 rounded-full glass-pill glass-pill-hover text-white font-black text-xs flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
                         >
                           {workFav ? <Check className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
                           <span>{workFav ? 'في قائمتي' : 'أضف لقائمتي'}</span>
@@ -437,20 +460,20 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
             </div>
           </div>
 
-          {/* Inline Centered Search Bar Bar (Template 2 middle section) */}
+          {/* Inline Centered Search Bar */}
           <div className="max-w-md mx-auto text-center space-y-2">
             <button
               type="button"
               onClick={onOpenSearch}
-              className="w-full h-11 px-4 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] border border-white/20 flex items-center justify-between text-xs text-white/75 cursor-pointer transition-colors"
+              className="glass-pill glass-pill-hover w-full h-11 px-4 rounded-full flex items-center justify-between text-xs text-white/90 cursor-pointer transition-colors"
             >
               <span className="flex items-center gap-2">
-                <Search className="w-4 h-4 text-red-400" />
+                <Search className="w-4 h-4 text-sky-100" />
                 <span>ابحث بالاسم أو التصنيف...</span>
               </span>
-              <span className="text-red-400 font-black">بحث</span>
+              <span className="text-white font-black">بحث</span>
             </button>
-            <div className="text-[11px] text-white/45">
+            <div className="text-[11px] text-white/80">
               أنميشن · أفلام · أنمي · مسلسلات تلفزيونية · كوميكس
             </div>
           </div>
@@ -491,23 +514,23 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                     onClick={() => (ep ? onPlayMedia(ep, work) : onSelectMedia(work))}
                     className="group text-right space-y-1.5 cursor-pointer"
                   >
-                    <div className="relative aspect-video rounded-xl overflow-hidden bg-neutral-900 border border-white/15 group-hover:border-red-500/70 transition-colors">
+                    <div className="relative aspect-video rounded-xl overflow-hidden glass-card-surface border border-white/35 group-hover:border-white transition-colors">
                       <img
                         src={work.bannerImage || work.coverImage}
                         alt={work.title}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                         referrerPolicy="no-referrer"
                       />
-                      <div className="absolute inset-0 bg-black/25 group-hover:bg-black/10 transition-colors flex items-center justify-center">
-                        <span className="w-8 h-8 rounded-full bg-black/60 border border-white/40 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                          <Play className="w-3.5 h-3.5 fill-white" />
+                      <div className="absolute inset-0 bg-[#162b63]/20 group-hover:bg-[#162b63]/10 transition-colors flex items-center justify-center">
+                        <span className="w-8 h-8 rounded-full bg-white text-[#2e58b8] flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity shadow-sm">
+                          <Play className="w-3.5 h-3.5 fill-[#2e58b8]" />
                         </span>
                       </div>
                     </div>
                     <div className="text-xs font-bold text-white line-clamp-1">
                       {work.title}
                     </div>
-                    <div className="text-[11px] text-white/55 line-clamp-1">
+                    <div className="text-[11px] text-white/85 line-clamp-1 whitespace-nowrap">
                       {ep ? `الحلقة ${ep.episodeNumber}` : `${work.episodesCount} حلقة`}
                     </div>
                   </button>
@@ -526,10 +549,10 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
   if (styleId === 'oli-studio') {
     const fanOffsets = [-2, -1, 0, 1, 2];
     return (
-      <section className="relative w-full overflow-hidden bg-[#0c0c10] border-b border-white/10 py-10 sm:py-14">
+      <section className="relative w-full overflow-hidden border-b border-white/25 pt-20 lg:pt-24 pb-12">
         <div
           aria-hidden="true"
-          className="absolute inset-0 pointer-events-none bg-[radial-gradient(circle_at_50%_18%,rgba(244,63,94,0.16),transparent_55%)]"
+          className="absolute inset-0 pointer-events-none bg-gradient-to-b from-[#1f4ea0]/35 via-[#3074ce]/20 to-transparent"
         />
 
         <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center space-y-7">
@@ -563,12 +586,12 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                       offset * -14
                     }deg) scale(${isCenter ? 1.06 : abs === 1 ? 0.96 : 0.88})`,
                   }}
-                  className={`relative rounded-2xl overflow-hidden border transition-all duration-300 cursor-pointer shrink-0 bg-neutral-900 ${
+                  className={`relative rounded-[20px] overflow-hidden border transition-all duration-300 cursor-pointer shrink-0 glass-card-surface ${
                     abs === 2 ? 'hidden md:block w-36 lg:w-44' : 'w-28 sm:w-44 md:w-48'
                   } aspect-[2/3] ${
                     isCenter
-                      ? 'border-rose-400 ring-2 ring-rose-500/40 shadow-[0_24px_60px_rgba(0,0,0,0.85)] z-20'
-                      : 'border-white/15 opacity-80 hover:opacity-100 z-10'
+                      ? 'border-white ring-2 ring-white/55 shadow-[0_24px_60px_rgba(14,42,106,0.38)] z-20'
+                      : 'border-white/35 opacity-85 hover:opacity-100 z-10'
                   }`}
                 >
                   <img
@@ -577,9 +600,9 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                     className="w-full h-full object-cover"
                     referrerPolicy="no-referrer"
                   />
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#162b63]/82 via-transparent to-transparent" />
                   <div className="absolute inset-x-0 bottom-0 p-2.5 text-right" dir="rtl">
-                    <div className="text-[10px] text-rose-300 font-bold tabular-nums">
+                    <div className="text-[10px] text-sky-100 font-bold tabular-nums whitespace-nowrap">
                       ★ {work.rating}
                     </div>
                     <div className="text-xs font-black text-white line-clamp-1">
@@ -613,9 +636,9 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
               <button
                 type="button"
                 onClick={handlePlayActive}
-                className="min-h-[44px] px-6 py-2 rounded-xl bg-white text-neutral-950 hover:bg-neutral-200 font-black text-xs sm:text-sm flex items-center gap-2 cursor-pointer transition-colors"
+                className="min-h-[44px] px-6 py-2 rounded-full bg-white text-[#1b3268] hover:bg-sky-50 font-black text-xs sm:text-sm flex items-center gap-2 cursor-pointer transition-colors shadow-lg"
               >
-                <Play className="w-4 h-4 fill-neutral-950" />
+                <Play className="w-4 h-4 fill-[#1b3268]" />
                 <span>مشاهدة الآن</span>
               </button>
 
@@ -647,23 +670,18 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
   // =========================================================================
   if (styleId === 'aurora-glass') {
     return (
-      <section className="relative w-full overflow-hidden bg-[#070c14] border-b border-emerald-400/15 py-8 sm:py-12">
-        <div
-          aria-hidden="true"
-          className="absolute inset-0 pointer-events-none bg-[radial-gradient(circle_at_80%_20%,rgba(16,185,129,0.18),transparent_48%),radial-gradient(circle_at_15%_75%,rgba(99,102,241,0.22),transparent_50%)]"
-        />
-
+      <section className="relative w-full overflow-hidden border-b border-white/25 pt-20 lg:pt-24 pb-10">
         <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="rounded-3xl bg-white/[0.04] border border-emerald-400/20 backdrop-blur-2xl p-5 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center shadow-2xl">
+          <div className="rounded-[28px] glass-window p-5 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
             <div className="lg:col-span-7 text-right space-y-4">
-              <div className="text-xs font-bold text-emerald-300 flex items-center gap-2">
+              <div className="text-xs font-bold text-sky-100 flex items-center gap-2">
                 <Sparkles className="w-4 h-4" />
-                <span>{getCategoryLabel(activeWork)} · ★ {activeWork.rating}</span>
+                <span className="whitespace-nowrap shrink-0">{getCategoryLabel(activeWork)} · ★ {activeWork.rating}</span>
               </div>
-              <h1 className="text-3xl sm:text-5xl font-black text-white leading-tight">
+              <h1 className="text-3xl sm:text-5xl font-black text-white leading-tight drop-shadow-sm">
                 {activeWork.title}
               </h1>
-              <p className="text-sm text-white/75 leading-relaxed line-clamp-3">
+              <p className="text-sm text-white/90 leading-relaxed line-clamp-3">
                 {activeWork.synopsis}
               </p>
 
@@ -671,21 +689,21 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                 <button
                   type="button"
                   onClick={handlePlayActive}
-                  className="min-h-[44px] px-6 py-2 rounded-full bg-emerald-500 hover:bg-emerald-400 text-neutral-950 font-black text-sm flex items-center gap-2 cursor-pointer"
+                  className="min-h-[44px] px-6 py-2 rounded-full bg-white hover:bg-blue-50 text-[#1b3268] font-black text-sm flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  <Play className="w-4 h-4 fill-neutral-950" />
+                  <Play className="w-4 h-4 fill-[#1b3268]" />
                   <span>تشغيل</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => onSelectMedia(activeWork)}
-                  className="min-h-[44px] px-5 py-2 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 text-white font-bold text-sm cursor-pointer"
+                  className="min-h-[44px] px-5 py-2 rounded-full glass-pill glass-pill-hover text-white font-bold text-sm cursor-pointer whitespace-nowrap shrink-0"
                 >
                   التفاصيل
                 </button>
               </div>
 
-              <div className="flex items-center gap-2 overflow-x-auto pt-3">
+              <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pt-3">
                 {orderedWorks.slice(0, 7).map((w, i) => (
                   <button
                     key={w.id}
@@ -693,8 +711,8 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                     onClick={() => setActiveIdx(i)}
                     className={`w-14 h-20 rounded-xl overflow-hidden border shrink-0 cursor-pointer transition-all ${
                       w.id === activeWork.id
-                        ? 'border-emerald-400 ring-2 ring-emerald-400/40 scale-105'
-                        : 'border-white/15 opacity-65 hover:opacity-100'
+                        ? 'border-white ring-2 ring-white/55 scale-105'
+                        : 'border-white/30 opacity-75 hover:opacity-100'
                     }`}
                   >
                     <img
@@ -711,7 +729,7 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
             <div className="lg:col-span-5 flex justify-center">
               <div
                 onClick={() => onSelectMedia(activeWork)}
-                className="w-60 sm:w-72 aspect-[2/3] rounded-3xl overflow-hidden border border-emerald-300/35 shadow-2xl cursor-pointer hover:scale-[1.02] transition-transform"
+                className="w-60 sm:w-72 aspect-[2/3] rounded-3xl overflow-hidden border-2 border-white/55 shadow-[0_24px_60px_rgba(14,42,106,0.34)] cursor-pointer hover:scale-[1.02] transition-transform"
               >
                 <img
                   src={artSrc}
@@ -728,76 +746,73 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
   }
 
   // =========================================================================
-  // STYLE 6: Cyber Neon HUD Stage
+  // STYLE 6: Blue Glass Crisp Stage
   // =========================================================================
   if (styleId === 'cyber-neon') {
     return (
-      <section className="relative w-full overflow-hidden bg-[#05050a] border-b border-cyan-400/30 py-8 sm:py-12">
-        <div
-          aria-hidden="true"
-          className="absolute inset-0 pointer-events-none bg-[radial-gradient(circle_at_25%_30%,rgba(6,182,212,0.22),transparent_48%),radial-gradient(circle_at_80%_70%,rgba(217,70,239,0.2),transparent_52%)]"
-        />
-
-        <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
-          <div className="lg:col-span-7 text-right space-y-4">
-            <div className="text-xs font-mono font-bold text-cyan-300 tracking-wide">
-              {getCategoryLabel(activeWork)} // ★ {activeWork.rating} // {activeWork.episodesCount} EP
+      <section className="relative w-full overflow-hidden border-b border-white/25 pt-20 lg:pt-24 pb-10">
+        <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="rounded-[28px] glass-indigo-panel p-5 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+            <div className="lg:col-span-7 text-right space-y-4">
+              <div className="text-xs font-mono font-bold text-sky-100 tracking-wide whitespace-nowrap">
+                {getCategoryLabel(activeWork)} · ★ {activeWork.rating} · {activeWork.episodesCount} حلقة
+              </div>
+              <h1 className="text-3xl sm:text-5xl font-black text-white leading-tight drop-shadow-sm">
+                {activeWork.title}
+              </h1>
+              <p className="text-sm text-white/90 leading-relaxed line-clamp-3">
+                {activeWork.synopsis}
+              </p>
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="button"
+                  onClick={handlePlayActive}
+                  className="min-h-[44px] px-6 py-2 rounded-full bg-white hover:bg-blue-50 text-[#1b3268] font-black text-sm flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Play className="w-4 h-4 fill-[#1b3268]" />
+                  <span>تشغيل الآن</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSelectMedia(activeWork)}
+                  className="min-h-[44px] px-5 py-2 rounded-full glass-pill glass-pill-hover text-white font-bold text-sm cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  المواسم والتفاصيل
+                </button>
+              </div>
+              <div className="flex items-center gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveIdx((p) => p - 1)}
+                  className="px-3 py-1.5 rounded-full glass-pill glass-pill-hover text-white text-xs font-bold cursor-pointer"
+                >
+                  السابق
+                </button>
+                <span className="text-xs font-mono text-white/85 tabular-nums whitespace-nowrap shrink-0">
+                  {safeIdx + 1} / {total}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveIdx((p) => p + 1)}
+                  className="px-3 py-1.5 rounded-full glass-pill glass-pill-hover text-white text-xs font-bold cursor-pointer"
+                >
+                  التالي
+                </button>
+              </div>
             </div>
-            <h1 className="text-3xl sm:text-5xl font-black text-white leading-tight drop-shadow-[0_0_24px_rgba(34,211,238,0.35)]">
-              {activeWork.title}
-            </h1>
-            <p className="text-sm text-white/80 leading-relaxed line-clamp-3">
-              {activeWork.synopsis}
-            </p>
-            <div className="flex flex-wrap items-center gap-3 pt-1">
-              <button
-                type="button"
-                onClick={handlePlayActive}
-                className="min-h-[44px] px-6 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-neutral-950 font-black text-sm flex items-center gap-2 cursor-pointer shadow-[0_0_24px_rgba(6,182,212,0.45)]"
-              >
-                <Play className="w-4 h-4 fill-neutral-950" />
-                <span>تشغيل الآن</span>
-              </button>
-              <button
-                type="button"
+
+            <div className="lg:col-span-5 flex justify-center">
+              <div
                 onClick={() => onSelectMedia(activeWork)}
-                className="min-h-[44px] px-5 py-2 rounded-xl bg-fuchsia-600/20 hover:bg-fuchsia-600/35 border border-fuchsia-400/60 text-fuchsia-200 font-bold text-sm cursor-pointer"
+                className="relative w-60 sm:w-72 aspect-[2/3] p-1.5 rounded-3xl border border-white/50 glass-azure-panel shadow-[0_24px_60px_rgba(14,42,106,0.34)] cursor-pointer"
               >
-                المواسم والتفاصيل
-              </button>
-            </div>
-            <div className="flex items-center gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setActiveIdx((p) => p - 1)}
-                className="px-3 py-1.5 rounded-lg bg-white/5 border border-cyan-400/40 text-cyan-300 text-xs font-bold cursor-pointer"
-              >
-                السابق
-              </button>
-              <span className="text-xs font-mono text-white/60 tabular-nums">
-                {safeIdx + 1} / {total}
-              </span>
-              <button
-                type="button"
-                onClick={() => setActiveIdx((p) => p + 1)}
-                className="px-3 py-1.5 rounded-lg bg-white/5 border border-cyan-400/40 text-cyan-300 text-xs font-bold cursor-pointer"
-              >
-                التالي
-              </button>
-            </div>
-          </div>
-
-          <div className="lg:col-span-5 flex justify-center">
-            <div
-              onClick={() => onSelectMedia(activeWork)}
-              className="relative w-60 sm:w-72 aspect-[2/3] p-1.5 rounded-2xl border border-cyan-400/60 bg-gradient-to-br from-cyan-500/20 to-fuchsia-500/20 shadow-[0_0_40px_rgba(6,182,212,0.25)] cursor-pointer"
-            >
-              <img
-                src={artSrc}
-                alt={activeWork.title}
-                className="w-full h-full object-cover rounded-xl"
-                referrerPolicy="no-referrer"
-              />
+                <img
+                  src={artSrc}
+                  alt={activeWork.title}
+                  className="w-full h-full object-cover rounded-2xl"
+                  referrerPolicy="no-referrer"
+                />
+              </div>
             </div>
           </div>
         </div>

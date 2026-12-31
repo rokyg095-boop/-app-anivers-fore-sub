@@ -84,6 +84,7 @@ export interface DubSeries {
   seasons: DubSeason[];
   episodes: DubEpisode[];
   category?: 'dubbed' | 'anime' | 'movie' | 'tv';
+  tmdbId?: number;
 }
 
 // 1. Pages for "أكرهك، أرجوك مت!" (I Hate You, Please Die!) - EXACT 36 pages provided by user

@@ -540,6 +540,8 @@ export interface ApiDiscoverItem {
   releaseDate: string;
   voteAverage: number;
   genres: string[];
+  genreIds?: number[];
+  originalLanguage?: string;
   episodesCount?: number;
 }
 

@@ -1,0 +1,687 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  Flame,
+  Globe,
+  Layers,
+  Loader2,
+  Play,
+  Search,
+  Star,
+  Tv,
+  X,
+} from 'lucide-react';
+import { NexstreamTvSection } from './NexstreamTvSection';
+
+interface TmdbTvItem {
+  tmdbId: number;
+  title: string;
+  originalTitle: string;
+  overview: string;
+  posterUrl: string;
+  backdropUrl: string;
+  releaseDate: string;
+  voteAverage: number;
+  genres?: string[];
+}
+
+interface TmdbEpisodeItem {
+  episodeNumber: number;
+  seasonNumber: number;
+  name: string;
+  overview: string;
+  airDate: string;
+  durationText: string;
+  stillUrl: string;
+  imdbRating?: string;
+}
+
+type TmdbFeedKey = 'trending' | 'popular' | 'top_rated';
+
+const FEED_OPTIONS: Array<{ key: TmdbFeedKey; label: string }> = [
+  { key: 'trending', label: 'الرائجة هذا الأسبوع' },
+  { key: 'popular', label: 'الأكثر شعبية' },
+  { key: 'top_rated', label: 'الأعلى تقييماً' },
+];
+
+export const TmdbTrendingTvSection: React.FC = () => {
+  const [feed, setFeed] = useState<TmdbFeedKey>('trending');
+  const [searchInput, setSearchInput] = useState<string>('');
+  const [activeQuery, setActiveQuery] = useState<string>('');
+  const [page, setPage] = useState<number>(1);
+  const [totalPages, setTotalPages] = useState<number>(1);
+  const [shows, setShows] = useState<TmdbTvItem[]>([]);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+  const [tmdbConfigured, setTmdbConfigured] = useState<boolean>(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Selected show modal & live NexStream playback state
+  const [selectedShow, setSelectedShow] = useState<TmdbTvItem | null>(null);
+  const [selectedSeason, setSelectedSeason] = useState<number>(1);
+  const [selectedEpisode, setSelectedEpisode] = useState<number>(1);
+  const [seasonsCount, setSeasonsCount] = useState<number>(1);
+  const [seasonEpisodes, setSeasonEpisodes] = useState<TmdbEpisodeItem[]>([]);
+  const [showGenres, setShowGenres] = useState<string[]>([]);
+  const [showOverview, setShowOverview] = useState<string>('');
+  const [enrichLoading, setEnrichLoading] = useState<boolean>(false);
+  const [playerActive, setPlayerActive] = useState<boolean>(false);
+
+  const loadShows = useCallback(
+    async (opts: {
+      nextFeed: TmdbFeedKey;
+      nextQuery: string;
+      nextPage: number;
+      append: boolean;
+      signal?: AbortSignal;
+    }) => {
+      if (opts.append) {
+        setLoadingMore(true);
+      } else {
+        setLoading(true);
+      }
+      setErrorMsg(null);
+
+      try {
+        const trimmedQ = opts.nextQuery.trim();
+        const url = trimmedQ
+          ? `/api/tmdb/search?type=tv&query=${encodeURIComponent(trimmedQ)}`
+          : `/api/tmdb/discover?category=tv&feed=${encodeURIComponent(opts.nextFeed)}&page=${opts.nextPage}`;
+
+        const res = await fetch(url, { signal: opts.signal });
+        const data = await res.json().catch(() => null);
+
+        if (!res.ok || !data?.ok) {
+          setErrorMsg('تعذّر جلب قائمة المسلسلات من TMDB حالياً.');
+          if (!opts.append) setShows([]);
+          return;
+        }
+
+        if (data.configured === false) {
+          setTmdbConfigured(false);
+          setShows([]);
+          return;
+        }
+
+        setTmdbConfigured(true);
+        const rawList: Array<Record<string, unknown>> = trimmedQ
+          ? Array.isArray(data.results)
+            ? data.results
+            : []
+          : Array.isArray(data.items)
+          ? data.items
+          : [];
+
+        const normalized: TmdbTvItem[] = rawList
+          .filter((item) => {
+            const id = Number(item.tmdbId);
+            const isTv = !item.mediaType || item.mediaType === 'tv';
+            return Number.isInteger(id) && id > 0 && isTv;
+          })
+          .map((item) => ({
+            tmdbId: Number(item.tmdbId),
+            title: String(item.title || item.originalTitle || '').trim(),
+            originalTitle: String(item.originalTitle || item.title || '').trim(),
+            overview: String(item.overview || '').trim(),
+            posterUrl: String(item.posterUrl || item.backdropUrl || ''),
+            backdropUrl: String(item.backdropUrl || item.posterUrl || ''),
+            releaseDate: String(item.releaseDate || ''),
+            voteAverage: Number(item.voteAverage || 0),
+            genres: Array.isArray(item.genres)
+              ? item.genres.map((g) => String(g)).filter(Boolean)
+              : [],
+          }))
+          .filter((item) => Boolean(item.title));
+
+        if (opts.append) {
+          setShows((prev) => {
+            const seen = new Set(prev.map((s) => s.tmdbId));
+            const uniqueNew = normalized.filter((s) => !seen.has(s.tmdbId));
+            return [...prev, ...uniqueNew];
+          });
+        } else {
+          setShows(normalized);
+        }
+
+        setPage(opts.nextPage);
+        setTotalPages(trimmedQ ? 1 : Math.max(1, Number(data.totalPages || 1)));
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        setErrorMsg('حدث خطأ أثناء الاتصال بالخادم لجلب مسلسلات TMDB.');
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadShows({
+      nextFeed: feed,
+      nextQuery: activeQuery,
+      nextPage: 1,
+      append: false,
+      signal: controller.signal,
+    });
+    return () => controller.abort();
+  }, [feed, activeQuery, loadShows]);
+
+  // Fetch season count & episodes from TMDB when a show or season is opened
+  useEffect(() => {
+    if (!selectedShow) return;
+    const controller = new AbortController();
+    let cancelled = false;
+    setEnrichLoading(true);
+
+    fetch(
+      `/api/tmdb/enrich?tmdbId=${selectedShow.tmdbId}&mediaType=tv&seasonNumber=${selectedSeason}`,
+      { signal: controller.signal }
+    )
+      .then((res) => res.json())
+      .then((data) => {
+        if (cancelled || !data?.ok || data.found === false) return;
+        const sc = Number(data.seasonsCount || 1);
+        setSeasonsCount(Math.max(1, Math.min(50, sc)));
+        if (Array.isArray(data.genres) && data.genres.length > 0) {
+          setShowGenres(data.genres.map((g: unknown) => String(g)).filter(Boolean));
+        }
+        if (typeof data.overview === 'string' && data.overview.trim()) {
+          setShowOverview(data.overview.trim());
+        }
+        const eps = Array.isArray(data.episodes)
+          ? (data.episodes as Array<Record<string, unknown>>).map((ep) => ({
+              episodeNumber: Number(ep.episodeNumber || 1),
+              seasonNumber: Number(ep.seasonNumber || selectedSeason),
+              name: String(ep.name || `الحلقة ${ep.episodeNumber || 1}`),
+              overview: String(ep.overview || ''),
+              airDate: String(ep.airDate || ''),
+              durationText: String(ep.durationText || ''),
+              stillUrl: String(ep.stillUrl || ''),
+              imdbRating: ep.imdbRating ? String(ep.imdbRating) : undefined,
+            }))
+          : [];
+        setSeasonEpisodes(eps);
+      })
+      .catch((err) => {
+        if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
+        setSeasonEpisodes([]);
+      })
+      .finally(() => {
+        if (!cancelled) setEnrichLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [selectedShow, selectedSeason]);
+
+  // Close modal on Escape & lock background scroll
+  useEffect(() => {
+    if (!selectedShow) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSelectedShow(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [selectedShow]);
+
+  const handleOpenShow = (show: TmdbTvItem) => {
+    setSelectedShow(show);
+    setSelectedSeason(1);
+    setSelectedEpisode(1);
+    setSeasonsCount(1);
+    setSeasonEpisodes([]);
+    setShowGenres(show.genres || []);
+    setShowOverview(show.overview || '');
+    setPlayerActive(false);
+  };
+
+  const handleSearchSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setActiveQuery(searchInput.trim());
+  };
+
+  const activeEpisodeObj = seasonEpisodes.find((ep) => ep.episodeNumber === selectedEpisode);
+
+  return (
+    <section className="space-y-6 pt-8 border-t border-white/20" dir="rtl">
+      {/* Header & Search */}
+      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-white/20 pb-5">
+        <div>
+          <div className="flex items-center gap-2 text-xs font-bold text-sky-100 tracking-wider mb-1">
+            <Flame className="w-4 h-4 text-sky-200" />
+            <span>استكشاف تلقائي من TMDB · بث عبر NexStream</span>
+          </div>
+          <h2 className="text-2xl sm:text-3xl font-black text-white flex items-center gap-2">
+            <Tv className="w-6 h-6 text-sky-100" />
+            <span>
+              {activeQuery ? `نتائج البحث في TMDB: «${activeQuery}»` : 'مسلسلات رائجة من TMDB'}
+            </span>
+          </h2>
+          <p className="text-xs sm:text-sm text-sky-50/85 mt-1 max-w-2xl leading-relaxed">
+            قائمة محدثة تلقائياً من TMDB مع بحث فوري وتشغيل مباشر للحلقات والمواسم عبر مشغّل NexStream دون التأثير على المسلسلات المضافة يدوياً أو روابط Google Drive.
+          </p>
+        </div>
+
+        <form onSubmit={handleSearchSubmit} className="flex items-center gap-2 w-full lg:w-auto">
+          <div className="relative flex-1 lg:w-72">
+            <Search className="w-4 h-4 text-sky-100/75 absolute top-1/2 right-3 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="ابحث عن أي مسلسل في TMDB..."
+              className="w-full glass-pill text-white placeholder:text-sky-100/65 text-xs rounded-xl py-2.5 pr-9 pl-8 focus:outline-none focus:border-white transition-colors"
+            />
+            {(searchInput || activeQuery) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchInput('');
+                  setActiveQuery('');
+                }}
+                className="text-sky-100/75 hover:text-white absolute top-1/2 left-2.5 -translate-y-1/2 cursor-pointer"
+                title="مسح البحث"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+          <button
+            type="submit"
+            className="px-4 py-2.5 rounded-xl bg-white hover:bg-sky-50 text-[#1b3268] text-xs font-black cursor-pointer shrink-0 transition-colors shadow-sm"
+          >
+            بحث
+          </button>
+        </form>
+      </div>
+
+      {/* Feed Switcher */}
+      {!activeQuery && tmdbConfigured && (
+        <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+          {FEED_OPTIONS.map((opt) => (
+            <button
+              key={opt.key}
+              type="button"
+              onClick={() => setFeed(opt.key)}
+              className={`px-3.5 py-2 rounded-full text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                feed === opt.key
+                  ? 'bg-white text-[#1b3268] border-white shadow'
+                  : 'glass-pill glass-pill-hover text-white'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Missing TMDB_API_KEY Notice */}
+      {!tmdbConfigured && !loading && (
+        <div className="p-5 rounded-2xl glass-azure-panel text-white text-xs sm:text-sm flex items-start gap-3">
+          <AlertCircle className="w-5 h-5 text-sky-100 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="font-black text-white">
+              مفتاح TMDB_API_KEY غير مضبوط بعد
+            </div>
+            <p className="leading-relaxed text-sky-50/90">
+              أضف المتغير <code className="font-mono bg-white/15 px-1.5 py-0.5 rounded" dir="ltr">TMDB_API_KEY</code> في إعدادات الأسرار (<span className="font-bold">Settings → Secrets</span>) بجانب <code className="font-mono bg-white/15 px-1.5 py-0.5 rounded" dir="ltr">NEXSTREAM_API_KEY</code> لتظهر المسلسلات الرائجة تلقائياً هنا.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Error State */}
+      {errorMsg && tmdbConfigured && !loading && (
+        <div className="p-4 rounded-2xl glass-azure-panel text-white text-xs font-bold flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 text-sky-100 shrink-0" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+
+      {/* Loading Skeleton */}
+      {loading && (
+        <div className="py-12 flex flex-col items-center justify-center gap-3 text-sky-100">
+          <Loader2 className="w-7 h-7 text-white animate-spin" />
+          <span className="text-xs font-bold">جاري تحميل المسلسلات من TMDB...</span>
+        </div>
+      )}
+
+      {/* Empty Search Result */}
+      {!loading && tmdbConfigured && !errorMsg && shows.length === 0 && (
+        <div className="py-10 text-center text-xs sm:text-sm text-sky-50/90 rounded-2xl glass-card-surface">
+          لم يُعثر على مسلسلات مطابقة في TMDB. جرّب البحث باسم إنجليزي أو عربي آخر.
+        </div>
+      )}
+
+      {/* Shows Grid */}
+      {!loading && tmdbConfigured && shows.length > 0 && (
+        <div className="space-y-6">
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 gap-2.5 sm:gap-3.5">
+            {shows.map((show) => (
+              <div
+                key={`tmdb-tv-${show.tmdbId}`}
+                onClick={() => handleOpenShow(show)}
+                className="group relative glass-card-surface hover:border-white/60 rounded-xl sm:rounded-2xl overflow-hidden flex flex-col justify-between transition-all duration-300 hover:-translate-y-0.5 cursor-pointer"
+              >
+                <div className="relative aspect-[2/3] bg-[#1a3e88]/40 overflow-hidden">
+                  {show.posterUrl ? (
+                    <img
+                      src={show.posterUrl}
+                      alt={show.title}
+                      loading="lazy"
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-sky-100/50">
+                      <Tv className="w-10 h-10" />
+                    </div>
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-[#163676]/85 via-[#1c4490]/15 to-transparent" />
+
+                  {show.voteAverage > 0 && (
+                    <div className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md glass-pill text-[10px] font-mono font-bold text-white flex items-center gap-0.5 tabular-nums whitespace-nowrap shrink-0">
+                      <Star className="w-2.5 h-2.5 fill-white text-white" />
+                      <span>{show.voteAverage.toFixed(1)}</span>
+                    </div>
+                  )}
+
+                  <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-[#163676]/30">
+                    <div className="w-10 h-10 rounded-full bg-white text-[#1b3268] flex items-center justify-center shadow-xl">
+                      <Play className="w-4 h-4 fill-[#1b3268] translate-x-[1px]" />
+                    </div>
+                  </div>
+
+                  <div className="absolute bottom-1.5 right-1.5 left-1.5 flex items-center justify-between text-[9px] sm:text-[10px] font-mono text-white">
+                    <span className="whitespace-nowrap shrink-0">{show.releaseDate ? show.releaseDate.slice(0, 4) : 'TMDB'}</span>
+                    <span className="px-1.5 py-0.5 rounded glass-pill text-white font-bold whitespace-nowrap shrink-0">
+                      NexStream
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-2 sm:p-2.5 space-y-0.5">
+                  <h3 className="text-[11px] sm:text-xs font-black text-white group-hover:text-sky-100 transition-colors line-clamp-1">
+                    {show.title}
+                  </h3>
+                  {show.originalTitle && show.originalTitle !== show.title && (
+                    <p className="text-[9px] sm:text-[10px] font-mono text-sky-100/75 line-clamp-1" dir="ltr">
+                      {show.originalTitle}
+                    </p>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {!activeQuery && page < totalPages && (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={() =>
+                  void loadShows({
+                    nextFeed: feed,
+                    nextQuery: '',
+                    nextPage: page + 1,
+                    append: true,
+                  })
+                }
+                className="px-6 py-2.5 rounded-full glass-pill glass-pill-hover text-white text-xs font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+              >
+                {loadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{loadingMore ? 'جاري التحميل...' : 'عرض المزيد من المسلسلات'}</span>
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Selected TMDB Show Modal with Seasons, Episodes & Embedded NexStream Player */}
+      {selectedShow && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#122d68]/65 backdrop-blur-2xl p-0 sm:p-4 overflow-hidden"
+          dir="rtl"
+          onClick={() => setSelectedShow(null)}
+        >
+          <div
+            className="relative w-full max-w-6xl h-[100dvh] sm:h-auto sm:max-h-[94dvh] glass-modal-panel rounded-none sm:rounded-3xl overflow-hidden shadow-2xl flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Header */}
+            <div className="px-4 sm:px-6 py-3 bg-white/10 border-b border-white/20 flex items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-sm sm:text-lg font-black text-white truncate">
+                    {selectedShow.title}
+                  </h3>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/15 text-sky-100 border border-white/25 whitespace-nowrap shrink-0">
+                    TMDB #{selectedShow.tmdbId}
+                  </span>
+                </div>
+                {selectedShow.originalTitle &&
+                  selectedShow.originalTitle !== selectedShow.title && (
+                    <div className="text-[11px] font-mono text-sky-100/80 truncate" dir="ltr">
+                      {selectedShow.originalTitle}
+                    </div>
+                  )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedShow(null)}
+                className="w-8 h-8 rounded-xl glass-pill glass-pill-hover text-white flex items-center justify-center cursor-pointer shrink-0"
+                title="إغلاق (Esc)"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Scrollable Body */}
+            <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 space-y-6">
+              {/* Embedded NexStream Player (activated when clicking Play or an episode) */}
+              {playerActive && (
+                <NexstreamTvSection
+                  tmdbId={selectedShow.tmdbId}
+                  mediaType="tv"
+                  seriesTitle={selectedShow.title}
+                  seriesOriginalTitle={selectedShow.originalTitle}
+                  category="tv"
+                  seasonNumber={selectedSeason}
+                  episodeNumber={selectedEpisode}
+                  episodeTitle={activeEpisodeObj?.name}
+                  hasDefinedEpisodes={seasonEpisodes.length > 0}
+                  definedSeasonsCount={seasonsCount}
+                  onChangeSeason={(nextSeason) => {
+                    setSelectedSeason(nextSeason);
+                    setSelectedEpisode(1);
+                  }}
+                  onChangeEpisode={(nextEp) => setSelectedEpisode(nextEp)}
+                />
+              )}
+
+              {/* Hero Summary (compact when player is active) */}
+              {!playerActive && (
+                <div className="relative rounded-2xl overflow-hidden glass-azure-panel p-4 sm:p-6 flex flex-col sm:flex-row gap-5 items-center sm:items-start">
+                  {selectedShow.posterUrl && (
+                    <img
+                      src={selectedShow.posterUrl}
+                      alt={selectedShow.title}
+                      className="w-32 sm:w-44 aspect-[2/3] rounded-xl object-cover shrink-0 border border-white/30 shadow-xl"
+                      referrerPolicy="no-referrer"
+                    />
+                  )}
+                  <div className="flex-1 space-y-3 text-right">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-sky-100/90">
+                      {selectedShow.voteAverage > 0 && (
+                        <span className="font-mono text-white font-bold flex items-center gap-1 tabular-nums">
+                          <Star className="w-3.5 h-3.5 fill-white text-white" />
+                          <span>{selectedShow.voteAverage.toFixed(1)}</span>
+                        </span>
+                      )}
+                      {selectedShow.releaseDate && (
+                        <span className="font-mono">{selectedShow.releaseDate.slice(0, 4)}</span>
+                      )}
+                      <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
+                        {seasonsCount} {seasonsCount === 1 ? 'موسم' : 'مواسم'}
+                      </span>
+                    </div>
+
+                    {showGenres.length > 0 && (
+                      <div className="text-xs text-sky-100 font-bold">
+                        {showGenres.join(' · ')}
+                      </div>
+                    )}
+
+                    <p className="text-xs sm:text-sm text-white/90 leading-relaxed max-w-3xl">
+                      {showOverview || 'لا يتوفر وصف عربي لهذا المسلسل حالياً.'}
+                    </p>
+
+                    <div className="pt-2">
+                      <button
+                        type="button"
+                        onClick={() => setPlayerActive(true)}
+                        className="px-5 py-2.5 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] font-black text-xs sm:text-sm flex items-center gap-2 shadow-lg cursor-pointer transition-colors"
+                      >
+                        <Globe className="w-4 h-4" />
+                        <span>
+                          تشغيل الموسم {selectedSeason} · الحلقة {selectedEpisode} عبر NexStream
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Season Buttons */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs sm:text-sm font-black text-white flex items-center gap-2">
+                    <Layers className="w-4 h-4 text-sky-200" />
+                    <span>المواسم ({seasonsCount})</span>
+                  </h4>
+                  {enrichLoading && (
+                    <span className="text-[11px] text-sky-100 flex items-center gap-1.5">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>جاري جلب الحلقات...</span>
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
+                  {Array.from({ length: Math.min(seasonsCount, 30) }, (_, i) => i + 1).map(
+                    (sNum) => (
+                      <button
+                        key={`modal-season-${sNum}`}
+                        type="button"
+                        onClick={() => {
+                          setSelectedSeason(sNum);
+                          setSelectedEpisode(1);
+                        }}
+                        className={`px-3.5 py-2 rounded-full text-xs font-bold shrink-0 whitespace-nowrap cursor-pointer border transition-colors ${
+                          selectedSeason === sNum
+                            ? 'bg-white text-[#1b3268] border-white shadow'
+                            : 'glass-pill glass-pill-hover text-white'
+                        }`}
+                      >
+                        الموسم {sNum}
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+
+              {/* Episodes Grid */}
+              {seasonEpisodes.length > 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-3.5">
+                  {seasonEpisodes.map((ep) => {
+                    const isPlayingThis =
+                      playerActive && ep.episodeNumber === selectedEpisode;
+                    return (
+                      <div
+                        key={`tmdb-ep-${selectedSeason}-${ep.episodeNumber}`}
+                        onClick={() => {
+                          setSelectedEpisode(ep.episodeNumber);
+                          setPlayerActive(true);
+                        }}
+                        className={`group rounded-2xl border p-2.5 flex flex-col justify-between transition-all cursor-pointer ${
+                          isPlayingThis
+                            ? 'bg-white/25 border-white ring-1 ring-white/70'
+                            : 'glass-card-surface hover:border-white/60'
+                        }`}
+                      >
+                        <div>
+                          <div className="relative aspect-video rounded-xl overflow-hidden bg-[#1a3e88]/40 mb-2">
+                            <img
+                              src={ep.stillUrl || selectedShow.backdropUrl || selectedShow.posterUrl}
+                              alt={ep.name}
+                              loading="lazy"
+                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                              referrerPolicy="no-referrer"
+                            />
+                            <div className="absolute inset-0 bg-gradient-to-t from-[#163676]/85 via-transparent to-transparent" />
+                            <div className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded glass-pill text-white font-mono text-[10px] font-bold tabular-nums whitespace-nowrap shrink-0">
+                              الحلقة {ep.episodeNumber}
+                            </div>
+                            {ep.durationText && (
+                              <div className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 rounded glass-pill text-white font-mono text-[10px] tabular-nums whitespace-nowrap shrink-0">
+                                {ep.durationText}
+                              </div>
+                            )}
+                            {isPlayingThis && (
+                              <div className="absolute inset-0 bg-[#1c4490]/40 flex items-center justify-center">
+                                <span className="w-9 h-9 rounded-full bg-white text-[#1b3268] flex items-center justify-center shadow-lg">
+                                  <Play className="w-4 h-4 fill-[#1b3268] translate-x-[1px]" />
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                          <h5 className="text-xs font-bold text-white line-clamp-1 mb-0.5 group-hover:text-sky-100">
+                            {ep.name}
+                          </h5>
+                          {ep.overview && (
+                            <p className="text-[11px] text-sky-50/80 line-clamp-2 leading-relaxed">
+                              {ep.overview}
+                            </p>
+                          )}
+                        </div>
+                        <div className="pt-2 mt-2 border-t border-white/15 flex items-center justify-between text-[10px]">
+                          <span className="text-sky-100/75 font-mono">{ep.airDate || ''}</span>
+                          <span className="text-white font-bold flex items-center gap-1 whitespace-nowrap shrink-0">
+                            <Play className="w-2.5 h-2.5 fill-white" />
+                            <span>{isPlayingThis ? 'يعمل الآن' : 'تشغيل'}</span>
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : !enrichLoading ? (
+                <div className="p-4 rounded-xl glass-card-surface text-xs text-white flex flex-wrap items-center justify-between gap-3">
+                  <span>
+                    لم ترجع تفاصيل حلقات الموسم {selectedSeason} من TMDB بعد — يمكنك تشغيل أي حلقة مباشرة عبر NexStream.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPlayerActive(true)}
+                    className="px-3.5 py-1.5 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] font-bold text-xs cursor-pointer shadow-sm"
+                  >
+                    فتح المشغّل واختيار الحلقة
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+};

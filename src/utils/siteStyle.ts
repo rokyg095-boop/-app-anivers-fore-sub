@@ -31,12 +31,12 @@ export interface SiteStyleMeta {
 export const SITE_STYLES: SiteStyleMeta[] = [
   {
     id: 'cinema-aura',
-    name: 'السينمائي المضيء',
+    name: 'السماء الزرقاء الزجاجية',
     tag: 'الافتراضي',
-    description: 'واجهة سينمائية بخلفية متوهجة تندمج مع ألوان العمل وشريط بوسترات أفقي.',
-    accentHex: '#7c3aed',
-    secondaryHex: '#ec4899',
-    bgHex: '#060911',
+    description: 'واجهة زجاجية شفافة زرقاء بأجواء أنمي سماوية ناعمة وتفاصيل واضحة.',
+    accentHex: '#4c8fe2',
+    secondaryHex: '#3d509e',
+    bgHex: '#3b82d6',
     previewType: 'cinema',
   },
   {

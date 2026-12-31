@@ -50,12 +50,31 @@ function readLocalCustomWorks(): Record<string, CustomWorkRecord> {
   }
 }
 
+const MAX_LOCAL_MIRROR_CHARS = 1_200_000;
+
 function writeLocalCustomWorks(data: Record<string, CustomWorkRecord>): void {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(CUSTOM_WORKS_STORAGE_KEY, JSON.stringify(data));
+    const serialized = JSON.stringify(data);
+    if (serialized.length > MAX_LOCAL_MIRROR_CHARS) {
+      // Avoid starving browser localStorage quota (needed for watch history, styles, favorites).
+      // Full dataset stays live in memory and synced from Firestore.
+      localStorage.removeItem(CUSTOM_WORKS_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(CUSTOM_WORKS_STORAGE_KEY, serialized);
   } catch (e) {
-    console.error('Failed to mirror custom works to localStorage:', e);
+    const isQuota =
+      e instanceof DOMException &&
+      (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED');
+    try {
+      localStorage.removeItem(CUSTOM_WORKS_STORAGE_KEY);
+    } catch {
+      // ignore storage cleanup errors
+    }
+    if (!isQuota) {
+      console.warn('Could not cache custom works locally (cloud sync remains active):', e);
+    }
   }
 }
 

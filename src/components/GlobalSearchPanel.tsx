@@ -174,32 +174,32 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
   };
 
   const renderSectionIcon = (sec: Exclude<SectionFilter, 'all'>) => {
-    if (sec === 'anime') return <Tv className="w-3.5 h-3.5 text-rose-400" />;
-    if (sec === 'movie') return <Film className="w-3.5 h-3.5 text-amber-400" />;
-    if (sec === 'tv') return <MonitorPlay className="w-3.5 h-3.5 text-sky-400" />;
-    if (sec === 'comics') return <BookOpen className="w-3.5 h-3.5 text-emerald-400" />;
-    return <Volume2 className="w-3.5 h-3.5 text-purple-400" />;
+    if (sec === 'anime') return <Tv className="w-3.5 h-3.5 text-white" />;
+    if (sec === 'movie') return <Film className="w-3.5 h-3.5 text-white" />;
+    if (sec === 'tv') return <MonitorPlay className="w-3.5 h-3.5 text-white" />;
+    if (sec === 'comics') return <BookOpen className="w-3.5 h-3.5 text-white" />;
+    return <Volume2 className="w-3.5 h-3.5 text-white" />;
   };
 
   return (
     <div className="space-y-4" dir="rtl">
-      {/* Search Box */}
+      {/* Frosted Periwinkle Search Input */}
       <div className="flex items-center gap-2">
         <div className="relative flex-1">
-          <Search className="w-4 h-4 text-neutral-400 absolute top-1/2 right-3.5 -translate-y-1/2 pointer-events-none" />
+          <Search className="w-4 h-4 text-white/85 absolute top-1/2 right-3.5 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="ابحث عن فيلم، أنمي، مسلسل تلفزيوني، كوميكس، أو اكتب تصنيفاً (أكشن، فانتازيا، دراما...)"
+            placeholder="ابحث عن فيلم، أنمي، مسلسل تلفزيوني، كوميكس، أو تصنيف..."
             autoFocus={isModal}
-            className="w-full min-h-[44px] bg-neutral-950 border border-neutral-700/90 focus:border-rose-500 rounded-2xl py-2.5 pr-10 pl-10 text-xs sm:text-sm text-white placeholder:text-neutral-500 focus:outline-none transition-colors"
+            className="w-full min-h-[44px] glass-pill rounded-full py-2.5 pr-10 pl-10 text-xs sm:text-sm text-white placeholder:text-white/75 focus:outline-none focus:border-white/70 transition-colors"
           />
           {query && (
             <button
               type="button"
               onClick={() => setQuery('')}
-              className="w-8 h-8 rounded-lg text-neutral-400 hover:text-white flex items-center justify-center absolute top-1/2 left-2 -translate-y-1/2 cursor-pointer"
+              className="w-8 h-8 rounded-full text-white/80 hover:text-white hover:bg-white/20 flex items-center justify-center absolute top-1/2 left-2 -translate-y-1/2 cursor-pointer transition-colors"
               aria-label="مسح البحث"
             >
               <X className="w-4 h-4" />
@@ -215,18 +215,18 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
               setSectionFilter('all');
               setSelectedGenre('all');
             }}
-            className="min-h-[44px] px-3.5 rounded-2xl bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+            className="min-h-[44px] px-4 rounded-full bg-white/22 hover:bg-white/32 border border-white/35 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
           >
             إعادة ضبط
           </button>
         )}
       </div>
 
-      {/* Section Filter Buttons */}
+      {/* Section Filter Pills */}
       <div className="space-y-2">
-        <div className="flex items-center gap-2 overflow-x-auto pb-1">
-          <span className="text-[11px] font-bold text-neutral-400 flex items-center gap-1 shrink-0">
-            <SlidersHorizontal className="w-3.5 h-3.5 text-rose-400" />
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+          <span className="text-[11px] font-bold text-white/90 flex items-center gap-1 shrink-0 whitespace-nowrap">
+            <SlidersHorizontal className="w-3.5 h-3.5 text-white" />
             <span>القسم:</span>
           </span>
           {SECTION_LABELS.map((sec) => {
@@ -236,10 +236,10 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
                 key={sec.id}
                 type="button"
                 onClick={() => setSectionFilter(sec.id)}
-                className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                className={`min-h-[34px] px-3.5 py-1.5 rounded-full text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-all border ${
                   active
-                    ? 'bg-rose-600 text-white border-rose-500 shadow'
-                    : 'bg-neutral-900 text-neutral-300 hover:text-white border-neutral-800'
+                    ? 'bg-white text-[#2e58b8] border-white shadow-sm'
+                    : 'bg-white/16 hover:bg-white/26 text-white border-white/28'
                 }`}
               >
                 {sec.label}
@@ -248,18 +248,18 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
           })}
         </div>
 
-        {/* Genre / Classification Filter Buttons */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-          <span className="text-[11px] font-bold text-neutral-400 shrink-0 ml-1">
+        {/* Genre Filter Pills */}
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+          <span className="text-[11px] font-bold text-white/90 shrink-0 ml-1 whitespace-nowrap">
             التصنيفات:
           </span>
           <button
             type="button"
             onClick={() => setSelectedGenre('all')}
-            className={`min-h-[34px] px-3 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+            className={`min-h-[32px] px-3 py-1 rounded-full text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer transition-all border ${
               selectedGenre === 'all'
-                ? 'bg-amber-500 text-neutral-950 border-amber-400 font-black'
-                : 'bg-neutral-900 text-neutral-400 hover:text-white border-neutral-800'
+                ? 'bg-white text-[#2e58b8] border-white shadow-sm'
+                : 'bg-white/14 hover:bg-white/24 text-white border-white/26'
             }`}
           >
             كل التصنيفات
@@ -271,10 +271,10 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
                 key={genre}
                 type="button"
                 onClick={() => setSelectedGenre(active ? 'all' : genre)}
-                className={`min-h-[34px] px-3 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                className={`min-h-[32px] px-3 py-1 rounded-full text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer transition-all border ${
                   active
-                    ? 'bg-amber-500 text-neutral-950 border-amber-400 font-black'
-                    : 'bg-neutral-900 text-neutral-300 hover:text-white border-neutral-800'
+                    ? 'bg-white text-[#2e58b8] border-white shadow-sm'
+                    : 'bg-white/14 hover:bg-white/24 text-white border-white/26'
                 }`}
               >
                 {genre}
@@ -287,8 +287,8 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
       {/* Results List */}
       {showResults && (
         <div className="pt-2 space-y-3">
-          <div className="flex items-center justify-between text-xs text-neutral-400 border-b border-neutral-800 pb-2">
-            <span>
+          <div className="flex items-center justify-between text-xs text-white/90 border-b border-white/25 pb-2">
+            <span className="font-semibold">
               نتائج البحث ({filteredItems.length})
               {selectedGenre !== 'all' ? ` · تصنيف: ${selectedGenre}` : ''}
             </span>
@@ -299,7 +299,7 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
                   if (onCloseModal) onCloseModal();
                   onNavigateTab('tv');
                 }}
-                className="text-sky-400 hover:underline font-bold cursor-pointer"
+                className="text-white underline font-bold cursor-pointer"
               >
                 الانتقال إلى قسم المسلسلات التلفزيونية
               </button>
@@ -307,7 +307,7 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
           </div>
 
           {filteredItems.length === 0 ? (
-            <div className="p-6 rounded-2xl bg-neutral-950 border border-neutral-800 text-center text-xs text-neutral-400">
+            <div className="p-6 rounded-2xl bg-white/14 border border-white/28 text-center text-xs text-white/90">
               لم يتم العثور على أعمال مطابقة لبحثك أو التصنيف المختار حالياً.
             </div>
           ) : (
@@ -317,33 +317,33 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
                   key={item.id}
                   type="button"
                   onClick={() => handleOpenItem(item)}
-                  className="text-right p-3 rounded-2xl bg-neutral-950 hover:bg-neutral-900 border border-neutral-800 hover:border-rose-500/50 flex items-center gap-3 transition-all cursor-pointer group"
+                  className="text-right p-2.5 rounded-2xl bg-white/16 hover:bg-white/28 border border-white/30 hover:border-white/65 flex items-center gap-3 transition-all cursor-pointer group backdrop-blur-md"
                 >
                   <img
                     src={item.coverImage}
                     alt={item.title}
-                    className="w-14 h-20 object-cover rounded-xl shrink-0 bg-neutral-900 border border-neutral-800"
+                    className="w-13 h-[74px] object-cover rounded-xl shrink-0 bg-white/20 border border-white/35"
                     referrerPolicy="no-referrer"
                   />
                   <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-1.5 text-[11px] text-neutral-400 mb-1">
+                    <div className="flex items-center gap-1.5 text-[10px] text-white/90 mb-1">
                       {renderSectionIcon(item.section)}
-                      <span className="font-bold text-neutral-300">{item.sectionLabel}</span>
+                      <span className="font-bold whitespace-nowrap shrink-0">{item.sectionLabel}</span>
                       <span aria-hidden="true">·</span>
-                      <span className="font-mono tabular-nums">{item.metaText}</span>
+                      <span className="tabular-nums whitespace-nowrap shrink-0 truncate">{item.metaText}</span>
                     </div>
-                    <h4 className="text-xs sm:text-sm font-black text-white group-hover:text-rose-400 transition-colors truncate">
+                    <h4 className="text-xs sm:text-sm font-black text-white truncate">
                       {item.title}
                     </h4>
-                    <p className="text-[11px] text-neutral-400 truncate mt-0.5">
+                    <p className="text-[11px] text-white/80 truncate mt-0.5">
                       {item.genres.slice(0, 3).join(' · ')}
                     </p>
                   </div>
-                  <div className="w-9 h-9 rounded-xl bg-neutral-900 group-hover:bg-rose-600 text-neutral-300 group-hover:text-white flex items-center justify-center shrink-0 transition-colors">
+                  <div className="w-8 h-8 rounded-full bg-white text-[#2e58b8] flex items-center justify-center shrink-0 shadow-sm group-hover:scale-105 transition-transform">
                     {item.kind === 'comic' ? (
-                      <BookOpen className="w-4 h-4" />
+                      <BookOpen className="w-3.5 h-3.5" />
                     ) : (
-                      <Play className="w-4 h-4 fill-current" />
+                      <Play className="w-3.5 h-3.5 fill-[#2e58b8] translate-x-[0.5px]" />
                     )}
                   </div>
                 </button>
@@ -375,17 +375,17 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/85 backdrop-blur-md p-3 sm:p-6 overflow-y-auto"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-[#1e428c]/48 backdrop-blur-xl p-3 sm:p-6 overflow-y-auto"
       dir="rtl"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl bg-neutral-900 border border-neutral-800 rounded-3xl shadow-2xl p-4 sm:p-6 my-4 sm:my-10 space-y-4"
+        className="w-full max-w-4xl glass-modal-panel rounded-[28px] p-4 sm:p-6 my-4 sm:my-10 space-y-4 text-white"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between border-b border-neutral-800 pb-3">
+        <div className="flex items-center justify-between border-b border-white/25 pb-3">
           <div className="flex items-center gap-2">
-            <Search className="w-5 h-5 text-rose-500" />
+            <Search className="w-5 h-5 text-white" />
             <h2 className="text-base sm:text-lg font-black text-white">
               البحث الشامل والتصفية بالتصنيفات
             </h2>
@@ -393,7 +393,7 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="min-h-[44px] min-w-[44px] rounded-xl bg-neutral-800 hover:bg-neutral-700 text-neutral-300 hover:text-white flex items-center justify-center cursor-pointer transition-colors"
+            className="w-10 h-10 rounded-full bg-white/20 hover:bg-white/32 border border-white/35 text-white flex items-center justify-center cursor-pointer transition-colors"
             aria-label="إغلاق البحث"
           >
             <X className="w-5 h-5" />

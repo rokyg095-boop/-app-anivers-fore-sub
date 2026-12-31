@@ -13,8 +13,9 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { Comic, DubEpisode, DubSeries } from '../data/mockData.ts';
-import { getCustomEpisodeSource } from '../utils/videoSource.ts';
+import { isEpisodeAvailableForWatch } from '../config/nexstream.ts';
 import { useFavorites } from '../utils/favorites.ts';
+import animeSkyBg from '../assets/images/anime_sky_backdrop_1798711303904.jpg';
 
 type BrowseCategoryFilter = 'all' | 'dubbed' | 'movie' | 'anime' | 'tv' | 'comics';
 
@@ -320,13 +321,13 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
         return;
       }
       const firstEp =
-        item.series.episodes?.find(
-          (ep) =>
-            !ep.isComingSoon ||
-            Boolean(
-              getCustomEpisodeSource(ep.id)?.driveLink ||
-                getCustomEpisodeSource(ep.id)?.videoUrl
-            )
+        item.series.episodes?.find((ep) =>
+          isEpisodeAvailableForWatch(
+            ep,
+            item.series,
+            item.series.tmdbId,
+            item.series.seasons?.[0]?.seasonNumber || 1
+          )
         ) ||
         item.series.episodes?.[0] ||
         item.series.seasons?.[0]?.episodes?.[0];
@@ -460,7 +461,7 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
     <>
       {/* Front-Page Entry Box ("خانة التصفح") placed directly below the Hero */}
       <section
-        className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8"
+        className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:px-8"
         aria-label="التصفح التفاعلي"
       >
         <div
@@ -473,7 +474,7 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
               setIsBrowseOpen(true);
             }
           }}
-          className="group relative overflow-hidden rounded-3xl border border-white/15 hover:border-violet-400/55 bg-[#0b1020]/90 backdrop-blur-xl p-5 sm:p-7 shadow-2xl cursor-pointer transition-colors duration-200"
+          className="glass-indigo-panel group relative overflow-hidden rounded-[26px] hover:border-white/60 p-5 sm:p-7 cursor-pointer transition-colors duration-200"
         >
           {/* Color-matched ambient backdrop from preview posters */}
           {previewPosters[0] && (
@@ -482,10 +483,10 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
                 src={previewPosters[0].coverImage}
                 alt=""
                 aria-hidden="true"
-                className="w-full h-full object-cover blur-3xl opacity-25 scale-125 group-hover:opacity-35 transition-opacity duration-300"
+                className="w-full h-full object-cover blur-3xl opacity-22 scale-125 group-hover:opacity-30 transition-opacity duration-300"
                 referrerPolicy="no-referrer"
               />
-              <div className="absolute inset-0 bg-gradient-to-l from-[#070b15]/95 via-[#090e1c]/80 to-[#090e1c]/60" />
+              <div className="absolute inset-0 bg-gradient-to-l from-[#2d4a9c]/72 via-[#3c6bc8]/50 to-[#5296e8]/36" />
             </div>
           )}
 
@@ -493,20 +494,20 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
             {/* Right Side: Clear "التصفح" Title & Description */}
             <div className="text-right space-y-2 max-w-xl w-full">
               <div className="flex items-center gap-2.5">
-                <span className="w-10 h-10 rounded-2xl bg-gradient-to-tr from-violet-600 via-fuchsia-500 to-amber-400 flex items-center justify-center text-white shadow-lg shadow-violet-950/50 shrink-0 group-hover:scale-105 transition-transform duration-200">
+                <span className="w-10 h-10 rounded-2xl bg-white/20 border border-white/35 backdrop-blur-md flex items-center justify-center text-white shrink-0 group-hover:bg-white/30 transition-colors duration-200">
                   <Compass className="w-5 h-5" />
                 </span>
                 <div>
                   <h2 className="text-2xl sm:text-3xl font-black text-white tracking-tight">
                     التصفح
                   </h2>
-                  <div className="text-xs text-violet-300 font-semibold tabular-nums">
+                  <div className="text-xs text-white/85 font-semibold tabular-nums">
                     {allItems.length} عمل · مسلسلات وأفلام وأنمي وكوميكس
                   </div>
                 </div>
               </div>
 
-              <p className="text-xs sm:text-sm text-white/75 leading-relaxed">
+              <p className="text-xs sm:text-sm text-white/90 leading-relaxed">
                 ادخل لاستعراض المسلسلات والأفلام مرتبة عرضياً بحركة ثلاثية الأبعاد سلسة — اسحب
                 وقلّب بين البوسترات وكأنك تتحرك داخل العرض.
               </p>
@@ -526,7 +527,7 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
                       style={{
                         transform: `rotate(${tilt}deg) translateY(${Math.abs(idx - 2) * 3}px)`,
                       }}
-                      className="w-12 h-16 sm:w-14 sm:h-20 rounded-xl overflow-hidden border border-white/25 bg-neutral-900 shadow-lg transition-transform duration-300 group-hover:scale-105"
+                      className="w-12 h-16 sm:w-14 sm:h-20 rounded-xl overflow-hidden border border-white/45 bg-[#2b5ea8]/40 transition-transform duration-300 group-hover:scale-105"
                     >
                       <img
                         src={poster.coverImage}
@@ -540,8 +541,8 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
                 })}
               </div>
 
-              <span className="min-h-[46px] px-6 py-2.5 rounded-full bg-violet-600 group-hover:bg-violet-500 text-white font-black text-sm shadow-xl shadow-violet-950/60 flex items-center gap-2 whitespace-nowrap shrink-0 transition-all duration-150 group-active:scale-95">
-                <Sparkles className="w-4 h-4 text-amber-200" />
+              <span className="min-h-[46px] px-6 py-2.5 rounded-full bg-white hover:bg-white/95 text-[#2e58b8] font-black text-sm flex items-center gap-2 whitespace-nowrap shrink-0 transition-all duration-150 group-active:scale-95">
+                <Sparkles className="w-4 h-4 text-[#3563c2]" />
                 <span>دخول التصفح</span>
                 <ChevronLeft className="w-4 h-4" />
               </span>
@@ -555,45 +556,50 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
         typeof document !== 'undefined' &&
         createPortal(
           <div
-            className="fixed inset-0 z-[100] bg-[#050811] text-white flex flex-col overflow-hidden select-none"
+            className="fixed inset-0 z-[100] bg-[#3b82d6] text-white flex flex-col overflow-hidden select-none"
             dir="rtl"
             role="dialog"
             aria-modal="true"
             aria-label="التصفح العرضي التفاعلي"
           >
-            {/* Dynamic Color-Matched Ambient Backdrop synced to Active Centered Work */}
-            {activeItem && (
-              <div className="absolute inset-0 pointer-events-none overflow-hidden">
+            {/* Sky-Blue Anime Backdrop (Sharp & Vivid) + Subtle Active Poster Tint */}
+            <div className="absolute inset-0 pointer-events-none overflow-hidden">
+              <img
+                src={animeSkyBg}
+                alt=""
+                aria-hidden="true"
+                className="w-full h-full object-cover brightness-[1.12] saturate-[1.3] contrast-[1.05]"
+              />
+              {activeItem && (
                 <div
                   ref={backdropGlowRef}
-                  className="absolute -inset-12 will-change-transform"
+                  className="absolute -inset-12 will-change-transform opacity-20 mix-blend-soft-light"
                 >
                   <img
                     key={activeItem.key}
                     src={activeItem.coverImage}
                     alt=""
                     aria-hidden="true"
-                    className="w-full h-full object-cover blur-3xl opacity-55 saturate-150 scale-110 transition-opacity duration-500"
+                    className="w-full h-full object-cover blur-2xl saturate-125 scale-110 transition-opacity duration-500"
                     referrerPolicy="no-referrer"
                   />
                 </div>
-                <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_40%,rgba(124,58,237,0.16),transparent_60%)]" />
-                <div className="absolute inset-0 bg-gradient-to-t from-[#050811] via-[#050811]/55 to-[#050811]/85" />
-              </div>
-            )}
+              )}
+              <div className="absolute inset-0 bg-gradient-to-b from-sky-950/10 via-transparent to-sky-950/24" />
+            </div>
 
             {/* Top Header & Category Filter Strip */}
             <header className="relative z-20 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-4 pb-2 flex flex-col gap-3 shrink-0">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
-                  <span className="w-9 h-9 rounded-xl bg-gradient-to-tr from-violet-600 via-fuchsia-500 to-amber-400 flex items-center justify-center shadow-lg">
+                  <span className="glass-azure-panel w-10 h-10 rounded-2xl flex items-center justify-center">
                     <Compass className="w-4 h-4 text-white" />
                   </span>
                   <div>
-                    <h2 className="text-lg sm:text-xl font-black text-white leading-tight">
+                    <h2 className="text-lg sm:text-xl font-black text-white leading-tight drop-shadow-sm">
                       التصفح
                     </h2>
-                    <p className="text-[11px] sm:text-xs text-white/65">
+                    <p className="text-[11px] sm:text-xs text-white/90">
                       اسحب يميناً أو يساراً للتقليب بسلاسة بين الأعمال
                     </p>
                   </div>
@@ -602,7 +608,7 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
                 <button
                   type="button"
                   onClick={() => setIsBrowseOpen(false)}
-                  className="min-h-[44px] px-4 py-2 rounded-full bg-white/10 hover:bg-white/20 border border-white/20 backdrop-blur-md text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+                  className="glass-pill glass-pill-hover min-h-[44px] px-4 py-2 rounded-full text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 whitespace-nowrap"
                   aria-label="إغلاق التصفح"
                 >
                   <X className="w-4 h-4" />
@@ -611,7 +617,7 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
               </div>
 
               {/* Filter Tabs */}
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
                 {FILTER_TABS.map((tab) => {
                   const selected = activeFilter === tab.id;
                   return (
@@ -624,8 +630,8 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
                       }}
                       className={`min-h-[38px] px-4 py-1.5 rounded-full text-xs font-bold whitespace-nowrap cursor-pointer transition-colors border shrink-0 ${
                         selected
-                          ? 'bg-white text-neutral-950 border-white shadow-lg'
-                          : 'bg-white/[0.06] hover:bg-white/[0.12] text-white/75 hover:text-white border-white/15'
+                          ? 'bg-white text-[#2e58b8] border-white shadow-sm'
+                          : 'glass-pill glass-pill-hover text-white/95'
                       }`}
                     >
                       {tab.label}
@@ -670,10 +676,10 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
                         style={{ transformStyle: 'preserve-3d' }}
                       >
                         <div
-                          className={`relative w-full h-full rounded-2xl overflow-hidden bg-neutral-900 border transition-shadow duration-300 ${
+                          className={`relative w-full h-full rounded-[22px] overflow-hidden bg-[#2b5ea8]/40 border transition-shadow duration-300 ${
                             isCenter
-                              ? 'border-violet-300/90 ring-2 ring-violet-400/50 shadow-[0_24px_60px_rgba(0,0,0,0.85)]'
-                              : 'border-white/20 shadow-[0_14px_35px_rgba(0,0,0,0.65)]'
+                              ? 'border-white ring-2 ring-white/60 shadow-[0_24px_60px_rgba(18,52,128,0.45)]'
+                              : 'border-white/50 shadow-[0_14px_32px_rgba(18,52,128,0.28)]'
                           }`}
                         >
                           <img
@@ -686,14 +692,14 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
                             className="w-full h-full object-cover will-change-transform pointer-events-none"
                             referrerPolicy="no-referrer"
                           />
-                          <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/10 to-transparent pointer-events-none" />
+                          <div className="absolute inset-0 bg-gradient-to-t from-[#183882]/82 via-[#2854aa]/15 to-transparent pointer-events-none" />
 
                           {/* Subtle card title badge inside poster for quick scanning */}
                           <div
                             className="absolute inset-x-0 bottom-0 p-3 text-right pointer-events-none"
                             dir="rtl"
                           >
-                            <div className="text-[10px] text-white/75 font-semibold truncate">
+                            <div className="text-[10px] text-white/90 font-semibold truncate whitespace-nowrap">
                               {item.categoryLabel} · ★ {item.rating}
                             </div>
                             <div className="text-xs sm:text-sm font-black text-white line-clamp-1">
@@ -717,7 +723,7 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
                       goToIndex(activeIndex - 1);
                     }}
                     disabled={activeIndex <= 0}
-                    className="hidden sm:flex absolute right-4 lg:right-8 top-1/2 -translate-y-1/2 z-30 w-12 h-12 rounded-full bg-black/50 hover:bg-white/20 disabled:opacity-25 border border-white/20 backdrop-blur-md text-white items-center justify-center cursor-pointer disabled:cursor-default transition-colors"
+                    className="hidden sm:flex glass-pill glass-pill-hover absolute right-4 lg:right-8 top-1/2 -translate-y-1/2 z-30 w-12 h-12 rounded-full disabled:opacity-30 text-white items-center justify-center cursor-pointer disabled:cursor-default transition-colors"
                     aria-label="العمل السابق"
                   >
                     <ChevronRight className="w-6 h-6" />
@@ -730,7 +736,7 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
                       goToIndex(activeIndex + 1);
                     }}
                     disabled={activeIndex >= filteredItems.length - 1}
-                    className="hidden sm:flex absolute left-4 lg:left-8 top-1/2 -translate-y-1/2 z-30 w-12 h-12 rounded-full bg-black/50 hover:bg-white/20 disabled:opacity-25 border border-white/20 backdrop-blur-md text-white items-center justify-center cursor-pointer disabled:cursor-default transition-colors"
+                    className="hidden sm:flex glass-pill glass-pill-hover absolute left-4 lg:left-8 top-1/2 -translate-y-1/2 z-30 w-12 h-12 rounded-full disabled:opacity-30 text-white items-center justify-center cursor-pointer disabled:cursor-default transition-colors"
                     aria-label="العمل التالي"
                   >
                     <ChevronLeft className="w-6 h-6" />
@@ -741,119 +747,123 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
 
             {/* Bottom Active Item Spotlight Info, Actions & Position Scrubber */}
             {activeItem && (
-              <footer className="relative z-20 max-w-3xl w-full mx-auto px-4 sm:px-6 pb-5 pt-2 shrink-0 text-center space-y-3">
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-center gap-2 text-xs text-white/80 font-semibold flex-wrap">
-                    <span className="text-violet-300 font-bold">{activeItem.categoryLabel}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-emerald-300 font-bold tabular-nums">
-                      ★ {activeItem.rating}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="tabular-nums">{activeItem.metaSummary}</span>
-                  </div>
-
-                  <h3 className="text-xl sm:text-3xl font-black text-white tracking-tight [text-wrap:balance] line-clamp-1">
-                    {activeItem.title}
-                  </h3>
-
-                  <p className="text-xs sm:text-sm text-white/70 max-w-xl mx-auto line-clamp-2 leading-relaxed">
-                    {activeItem.synopsis}
-                  </p>
-                </div>
-
-                {/* Primary CTA Row */}
-                <div className="flex items-center justify-center gap-2.5 flex-wrap pt-1">
-                  <button
-                    type="button"
-                    onClick={() => openItemPlayOrRead(activeItem)}
-                    className="min-h-[44px] px-6 py-2 rounded-full bg-violet-600 hover:bg-violet-500 text-white font-black text-xs sm:text-sm shadow-xl shadow-violet-950/60 flex items-center gap-2 cursor-pointer transition-all active:scale-95"
-                  >
-                    {activeItem.kind === 'comic' ? (
-                      <>
-                        <BookOpen className="w-4 h-4" />
-                        <span>اقرأ الآن</span>
-                      </>
-                    ) : (
-                      <>
-                        <Play className="w-4 h-4 fill-white" />
-                        <span>مشاهدة الآن</span>
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => openItemDetails(activeItem)}
-                    className="min-h-[44px] px-5 py-2 rounded-full bg-white/10 hover:bg-white/20 border border-white/25 backdrop-blur-md text-white font-bold text-xs sm:text-sm flex items-center gap-2 cursor-pointer transition-colors"
-                  >
-                    <Info className="w-4 h-4 text-violet-200" />
-                    <span>{activeItem.kind === 'comic' ? 'الفصول والتفاصيل' : 'التفاصيل والمواسم'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => toggleFavorite(activeItem.id)}
-                    className={`min-h-[44px] min-w-[44px] w-11 h-11 rounded-full border backdrop-blur-md flex items-center justify-center cursor-pointer transition-colors ${
-                      activeFav
-                        ? 'bg-rose-500/30 border-rose-300/80 text-rose-100'
-                        : 'bg-white/10 hover:bg-white/20 border-white/25 text-white'
-                    }`}
-                    aria-label={activeFav ? 'إزالة من المفضلة' : 'إضافة إلى المفضلة'}
-                    title={activeFav ? 'في قائمتك' : 'أضف لقائمتي'}
-                  >
-                    {activeFav ? (
-                      <Heart className="w-4 h-4 fill-rose-400 text-rose-400" />
-                    ) : (
-                      <Plus className="w-4 h-4" />
-                    )}
-                  </button>
-                </div>
-
-                {/* Mobile Arrows + Interactive Progress Dots */}
-                {filteredItems.length > 1 && (
-                  <div className="flex items-center justify-center gap-3 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => goToIndex(activeIndex - 1)}
-                      disabled={activeIndex <= 0}
-                      className="sm:hidden min-h-[40px] min-w-[40px] rounded-full bg-white/10 disabled:opacity-25 border border-white/20 flex items-center justify-center cursor-pointer"
-                      aria-label="العمل السابق"
-                    >
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
-
-                    <div className="flex items-center gap-1.5 overflow-x-auto max-w-[220px] sm:max-w-md py-1 px-2">
-                      {filteredItems.map((item, idx) => (
-                        <button
-                          key={item.key}
-                          type="button"
-                          onClick={() => goToIndex(idx)}
-                          aria-label={item.title}
-                          className={`h-2 rounded-full transition-all cursor-pointer shrink-0 ${
-                            idx === activeIndex
-                              ? 'w-7 bg-violet-400'
-                              : 'w-2 bg-white/25 hover:bg-white/50'
-                          }`}
-                        />
-                      ))}
+              <footer className="relative z-20 max-w-3xl w-full mx-auto px-4 sm:px-6 pb-5 pt-2 shrink-0">
+                <div className="glass-window rounded-[26px] p-4 sm:p-5 text-center space-y-3">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-center gap-2 text-xs text-white/95 font-semibold flex-wrap">
+                      <span className="glass-pill px-2.5 py-0.5 rounded-full text-white font-bold whitespace-nowrap shrink-0">
+                        {activeItem.categoryLabel}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="bg-white/90 text-[#2e58b8] px-2 py-0.5 rounded-full font-black tabular-nums whitespace-nowrap shrink-0">
+                        ★ {activeItem.rating}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="tabular-nums whitespace-nowrap shrink-0">{activeItem.metaSummary}</span>
                     </div>
 
-                    <span className="text-[11px] font-mono text-white/65 tabular-nums">
-                      {activeIndex + 1} / {filteredItems.length}
-                    </span>
+                    <h3 className="text-xl sm:text-3xl font-black text-white tracking-tight [text-wrap:balance] line-clamp-1 drop-shadow-sm">
+                      {activeItem.title}
+                    </h3>
+
+                    <p className="text-xs sm:text-sm text-white/90 max-w-xl mx-auto line-clamp-2 leading-relaxed">
+                      {activeItem.synopsis}
+                    </p>
+                  </div>
+
+                  {/* Primary CTA Row */}
+                  <div className="flex items-center justify-center gap-2.5 flex-wrap pt-1">
+                    <button
+                      type="button"
+                      onClick={() => openItemPlayOrRead(activeItem)}
+                      className="min-h-[44px] px-6 py-2 rounded-full bg-white hover:bg-white/95 text-[#2e58b8] font-black text-xs sm:text-sm shadow-sm flex items-center gap-2 cursor-pointer transition-all active:scale-95 whitespace-nowrap shrink-0"
+                    >
+                      {activeItem.kind === 'comic' ? (
+                        <>
+                          <BookOpen className="w-4 h-4" />
+                          <span>اقرأ الآن</span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-4 h-4 fill-[#2e58b8] text-[#2e58b8]" />
+                          <span>مشاهدة الآن</span>
+                        </>
+                      )}
+                    </button>
 
                     <button
                       type="button"
-                      onClick={() => goToIndex(activeIndex + 1)}
-                      disabled={activeIndex >= filteredItems.length - 1}
-                      className="sm:hidden min-h-[40px] min-w-[40px] rounded-full bg-white/10 disabled:opacity-25 border border-white/20 flex items-center justify-center cursor-pointer"
-                      aria-label="العمل التالي"
+                      onClick={() => openItemDetails(activeItem)}
+                      className="glass-pill glass-pill-hover min-h-[44px] px-5 py-2 rounded-full text-white font-bold text-xs sm:text-sm flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0"
                     >
-                      <ChevronLeft className="w-4 h-4" />
+                      <Info className="w-4 h-4 text-white/90" />
+                      <span>{activeItem.kind === 'comic' ? 'الفصول والتفاصيل' : 'التفاصيل والمواسم'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => toggleFavorite(activeItem.id)}
+                      className={`min-h-[44px] min-w-[44px] w-11 h-11 rounded-full border flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+                        activeFav
+                          ? 'bg-white border-white text-[#2e58b8]'
+                          : 'glass-pill glass-pill-hover text-white'
+                      }`}
+                      aria-label={activeFav ? 'إزالة من المفضلة' : 'إضافة إلى المفضلة'}
+                      title={activeFav ? 'في قائمتك' : 'أضف لقائمتي'}
+                    >
+                      {activeFav ? (
+                        <Heart className="w-4 h-4 fill-[#305cc2] text-[#305cc2]" />
+                      ) : (
+                        <Plus className="w-4 h-4" />
+                      )}
                     </button>
                   </div>
-                )}
+
+                  {/* Mobile Arrows + Interactive Progress Dots */}
+                  {filteredItems.length > 1 && (
+                    <div className="flex items-center justify-center gap-3 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => goToIndex(activeIndex - 1)}
+                        disabled={activeIndex <= 0}
+                        className="sm:hidden glass-pill min-h-[40px] min-w-[40px] rounded-full disabled:opacity-30 flex items-center justify-center cursor-pointer text-white"
+                        aria-label="العمل السابق"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+
+                      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar max-w-[220px] sm:max-w-md py-1 px-2">
+                        {filteredItems.map((item, idx) => (
+                          <button
+                            key={item.key}
+                            type="button"
+                            onClick={() => goToIndex(idx)}
+                            aria-label={item.title}
+                            className={`h-2 rounded-full transition-all cursor-pointer shrink-0 ${
+                              idx === activeIndex
+                                ? 'w-7 bg-white'
+                                : 'w-2 bg-white/40 hover:bg-white/75'
+                            }`}
+                          />
+                        ))}
+                      </div>
+
+                      <span className="text-[11px] font-mono text-white/90 tabular-nums whitespace-nowrap shrink-0">
+                        {activeIndex + 1} / {filteredItems.length}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => goToIndex(activeIndex + 1)}
+                        disabled={activeIndex >= filteredItems.length - 1}
+                        className="sm:hidden glass-pill min-h-[40px] min-w-[40px] rounded-full disabled:opacity-30 flex items-center justify-center cursor-pointer text-white"
+                        aria-label="العمل التالي"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+                </div>
               </footer>
             )}
           </div>,

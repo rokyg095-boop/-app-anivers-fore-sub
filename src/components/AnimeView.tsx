@@ -11,8 +11,7 @@ import {
   CheckCircle2,
   ShieldCheck,
   Flame,
-  Film,
-  Plus
+  Plus,
 } from 'lucide-react';
 import { ANIME_WORKS, DubSeries, DubEpisode } from '../data/mockData';
 import { getCustomEpisodeSource, SOURCES_UPDATED_EVENT } from '../utils/videoSource';
@@ -21,11 +20,15 @@ import {
   CATALOG_OVERRIDES_UPDATED_EVENT,
   getEffectiveWorksByCategory,
 } from '../utils/catalogOverrides';
+import {
+  isEpisodeAvailableForWatch,
+  isEpisodePlayableViaNexstream,
+} from '../config/nexstream';
 
 interface AnimeViewProps {
   onSelectSeries: (series: DubSeries) => void;
   onPlayEpisode: (episode: DubEpisode, series: DubSeries) => void;
-  onOpenAdmin: () => void;
+  onOpenAdmin?: () => void;
   isOwnerAdmin?: boolean;
   onOpenCreateWork?: () => void;
 }
@@ -59,26 +62,27 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
 
   if (allAnimeWorks.length === 0) {
     return (
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-16 text-center space-y-4" dir="rtl">
-        <Tv className="w-12 h-12 text-rose-500 mx-auto opacity-80" />
-        <h2 className="text-2xl font-black text-white">لا توجد مسلسلات أنمي معروضة حالياً</h2>
-        <p className="text-sm text-neutral-400">
-          يمكن للمشرف إضافة أنمي جديد أو استعادة الأعمال من لوحة تحكم المشرف.
-        </p>
-        {isOwnerAdmin && (
-          <button
-            onClick={onOpenAdmin}
-            className="px-4 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
-          >
-            <ShieldCheck className="w-4 h-4" />
-            <span>فتح لوحة المشرف</span>
-          </button>
-        )}
+      <div className="max-w-[1380px] mx-auto px-4 sm:px-6 lg:pr-20 lg:pl-8 py-16 text-center space-y-4" dir="rtl">
+        <div className="rounded-[28px] glass-window p-10 space-y-4">
+          <Tv className="w-12 h-12 text-white mx-auto opacity-90" />
+          <h2 className="text-2xl font-black text-white">لا توجد مسلسلات أنمي معروضة حالياً</h2>
+          <p className="text-sm text-white/85">
+            يمكن للمشرف إضافة أنمي جديد أو استعادة الأعمال من لوحة تحكم المشرف.
+          </p>
+          {isOwnerAdmin && onOpenAdmin && (
+            <button
+              onClick={onOpenAdmin}
+              className="px-5 py-2.5 bg-white hover:bg-blue-50 text-[#2e58b8] rounded-full text-xs font-black inline-flex items-center gap-2 cursor-pointer shadow-sm"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>فتح لوحة المشرف</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
 
-  // Active highlighted anime
   const activeAnime =
     allAnimeWorks.find((a) => a.id === selectedAnimeId) || allAnimeWorks[0];
 
@@ -90,10 +94,15 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
   const displayedEpisodes = currentSeason?.episodes || activeAnime.episodes || [];
 
   const firstPlayableEpisode =
-    displayedEpisodes.find((e) => !e.isComingSoon || Boolean(getCustomEpisodeSource(e.id)?.driveLink)) ||
-    displayedEpisodes[0];
+    displayedEpisodes.find((e) =>
+      isEpisodeAvailableForWatch(
+        e,
+        activeAnime,
+        activeAnime.tmdbId,
+        currentSeason?.seasonNumber || 1
+      )
+    ) || displayedEpisodes[0];
 
-  // Filtering for Catalog
   const filteredAnime = allAnimeWorks.filter((anime) => {
     const matchesSearch =
       anime.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -104,101 +113,98 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
     return matchesSearch && matchesGenre;
   });
 
+  const animeGenres = Array.from(
+    new Set(allAnimeWorks.flatMap((a) => a.genres || []).filter(Boolean))
+  );
+
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-12" dir="rtl">
-      {/* Anime Section Header Banner */}
-      <div className="border-b border-neutral-800 pb-6 flex flex-col md:flex-row md:items-end justify-between gap-4">
+    <div className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8 py-6 sm:py-10 space-y-8 overflow-x-hidden" dir="rtl">
+      {/* Header */}
+      <div className="rounded-[26px] glass-window p-5 sm:p-6 flex flex-col md:flex-row md:items-end justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2 text-xs font-bold text-rose-500 font-mono tracking-wider mb-1">
-            <Tv className="w-4 h-4" />
+          <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-white mb-1">
+            <Tv className="w-4 h-4 shrink-0" />
             <span>قسم الأنمي الياباني المترجم والمدبلج</span>
-            <span className="px-2 py-0.5 rounded-full bg-rose-500/10 text-rose-400 border border-rose-500/30 text-[10px]">
+            <span className="px-2.5 py-0.5 rounded-full glass-pill text-[10px] whitespace-nowrap shrink-0 tabular-nums">
               {allAnimeWorks.length} أعمال متاحة
             </span>
           </div>
-          <h1 className="text-3xl sm:text-5xl font-black text-white mt-1">
-            عالم الأنمي (AniVerse Anime)
+          <h1 className="text-2xl sm:text-4xl font-black text-white mt-1 drop-shadow-sm">
+            عالم الأنمي
           </h1>
-          <p className="text-sm text-neutral-400 mt-2 max-w-2xl leading-relaxed">
-            استمتع بأروع مسلسلات الأنمي الكلاسيكية والحديثة بأعلى دقة أصلية، مع إمكانية ربط كل حلقة مباشرة بروابط التخزين السحابي (Google Drive) ودعم المشاهدة السلسة.
+          <p className="text-xs sm:text-sm text-white/90 mt-1.5 max-w-2xl leading-relaxed">
+            استمتع بأروع مسلسلات الأنمي الكلاسيكية والحديثة بأعلى دقة أصلية مع دعم Google Drive وNexStream.
           </p>
         </div>
 
-        {/* Search & Action Box */}
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-          <div className="relative w-full sm:w-64">
-            <Search className="w-4 h-4 text-neutral-500 absolute top-1/2 right-3 -translate-y-1/2" />
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+          <div className="relative w-full sm:w-60">
+            <Search className="w-4 h-4 text-white/85 absolute top-1/2 right-3.5 -translate-y-1/2" />
             <input
               type="text"
               placeholder="ابحث عن أنمي..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full bg-neutral-900 border border-neutral-800 text-white text-xs rounded-xl py-2.5 pr-9 pl-3 focus:outline-none focus:border-rose-500 transition-colors"
+              className="w-full glass-pill text-white placeholder:text-white/75 text-xs rounded-full py-2.5 pr-10 pl-4 focus:outline-none focus:border-white/70 transition-colors"
             />
           </div>
 
           {isOwnerAdmin && onOpenCreateWork && (
             <button
               onClick={onOpenCreateWork}
-              className="px-4 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-black flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0 shadow"
+              className="px-4 py-2.5 bg-white hover:bg-blue-50 text-[#2e58b8] rounded-full text-xs font-black flex items-center justify-center gap-1.5 transition-colors cursor-pointer shrink-0 shadow-sm whitespace-nowrap"
             >
               <Plus className="w-4 h-4" />
-              <span>إضافة أنمي بحلقات كاملة</span>
+              <span>إضافة أنمي</span>
             </button>
           )}
 
-          {isOwnerAdmin && (
+          {isOwnerAdmin && onOpenAdmin && (
             <button
               onClick={onOpenAdmin}
-              className="px-3.5 py-2.5 bg-neutral-900 hover:bg-neutral-800 text-neutral-300 hover:text-white border border-neutral-800 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+              className="px-4 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               title="إدارة روابط درايف للأنمي"
             >
-              <ShieldCheck className="w-4 h-4 text-rose-500" />
-              <span>إدارة الأنمي والروابط</span>
+              <ShieldCheck className="w-4 h-4" />
+              <span>إدارة الروابط</span>
             </button>
           )}
         </div>
       </div>
 
-      {/* Genre Filter Bar */}
-      {(() => {
-        const animeGenres = Array.from(
-          new Set(allAnimeWorks.flatMap((a) => a.genres || []).filter(Boolean))
-        );
-        if (animeGenres.length === 0) return null;
-        return (
-          <div className="flex items-center gap-2 overflow-x-auto pb-1">
+      {/* Genre Filters */}
+      {animeGenres.length > 0 && (
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+          <button
+            type="button"
+            onClick={() => setSelectedGenre('all')}
+            className={`min-h-[36px] px-4 py-1.5 rounded-full text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-all ${
+              selectedGenre === 'all'
+                ? 'bg-white text-[#2e58b8] border-white shadow-sm'
+                : 'glass-pill text-white hover:bg-white/25'
+            }`}
+          >
+            جميع التصنيفات
+          </button>
+          {animeGenres.map((genre) => (
             <button
+              key={genre}
               type="button"
-              onClick={() => setSelectedGenre('all')}
-              className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer border transition-colors ${
-                selectedGenre === 'all'
-                  ? 'bg-rose-600 text-white border-rose-500 shadow'
-                  : 'bg-neutral-900 text-neutral-400 hover:text-white border-neutral-800'
+              onClick={() => setSelectedGenre(selectedGenre === genre ? 'all' : genre)}
+              className={`min-h-[36px] px-4 py-1.5 rounded-full text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer border transition-all ${
+                selectedGenre === genre
+                  ? 'bg-white text-[#2e58b8] border-white shadow-sm'
+                  : 'glass-pill text-white hover:bg-white/25'
               }`}
             >
-              جميع التصنيفات
+              {genre}
             </button>
-            {animeGenres.map((genre) => (
-              <button
-                key={genre}
-                type="button"
-                onClick={() => setSelectedGenre(selectedGenre === genre ? 'all' : genre)}
-                className={`min-h-[36px] px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap cursor-pointer border transition-colors ${
-                  selectedGenre === genre
-                    ? 'bg-rose-600 text-white border-rose-500 shadow'
-                    : 'bg-neutral-900 text-neutral-300 hover:text-white border-neutral-800'
-                }`}
-              >
-                {genre}
-              </button>
-            ))}
-          </div>
-        );
-      })()}
+          ))}
+        </div>
+      )}
 
-      {/* Anime Quick Switcher Bar */}
-      <div className="flex items-center gap-3 overflow-x-auto pb-1">
+      {/* Quick Switcher */}
+      <div className="flex items-center gap-2.5 overflow-x-auto no-scrollbar pb-1">
         {allAnimeWorks.map((anime) => {
           const isSelected = activeAnime.id === anime.id;
           return (
@@ -208,15 +214,19 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
                 setSelectedAnimeId(anime.id);
                 setSelectedSeasonIdx(0);
               }}
-              className={`px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm transition-all cursor-pointer flex items-center gap-2 shrink-0 ${
+              className={`px-4 py-2 rounded-full font-bold text-xs transition-all cursor-pointer flex items-center gap-2 shrink-0 whitespace-nowrap border ${
                 isSelected
-                  ? 'bg-rose-600 text-white shadow-lg shadow-rose-950/40 border border-rose-500 font-black'
-                  : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-800 border border-neutral-800'
+                  ? 'bg-white text-[#2e58b8] border-white shadow-sm font-black'
+                  : 'glass-pill glass-pill-hover text-white'
               }`}
             >
-              <Tv className="w-4 h-4" />
+              <Tv className="w-3.5 h-3.5 shrink-0" />
               <span>{anime.title}</span>
-              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-black/25">
+              <span
+                className={`text-[10px] px-2 py-0.5 rounded-full tabular-nums whitespace-nowrap shrink-0 ${
+                  isSelected ? 'bg-[#e6effc] text-[#2e58b8]' : 'bg-white/20 text-white'
+                }`}
+              >
                 {anime.episodesCount} حلقة
               </span>
             </button>
@@ -224,16 +234,12 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
         })}
       </div>
 
-      {/* Featured Anime Hero Showcase */}
-      <div className="relative rounded-3xl overflow-hidden border-2 border-rose-500/40 bg-gradient-to-br from-neutral-900 via-neutral-900 to-rose-950/40 p-6 sm:p-10 shadow-2xl">
-        {/* Ambient Backlight */}
-        <div className="absolute top-0 right-0 w-96 h-96 bg-rose-500/10 rounded-full blur-3xl pointer-events-none" />
-
-        <div className="relative z-10 flex flex-col lg:flex-row items-center lg:items-start gap-8">
-          {/* Poster Box */}
+      {/* Featured Anime Showcase */}
+      <div className="relative rounded-[28px] overflow-hidden glass-window p-5 sm:p-8">
+        <div className="relative z-10 flex flex-col lg:flex-row items-center lg:items-start gap-6 sm:gap-8">
           <div
             onClick={() => onSelectSeries(activeAnime)}
-            className="w-48 sm:w-64 aspect-[2/3] rounded-2xl overflow-hidden shrink-0 shadow-2xl border-2 border-rose-500/50 cursor-pointer group bg-neutral-950 relative"
+            className="w-44 sm:w-56 aspect-[2/3] rounded-[22px] overflow-hidden shrink-0 shadow-lg border-2 border-white/55 cursor-pointer group bg-white/20 relative"
           >
             <img
               src={activeAnime.coverImage}
@@ -241,56 +247,55 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
               referrerPolicy="no-referrer"
             />
-            <div className="absolute inset-0 bg-gradient-to-t from-neutral-950/80 via-transparent to-transparent" />
+            <div className="absolute inset-0 bg-gradient-to-t from-[#162b63]/65 via-transparent to-transparent" />
 
-            <div className="absolute top-3 right-3 bg-rose-600 text-white font-mono text-[10px] font-bold px-2 py-0.5 rounded-full shadow flex items-center gap-1">
+            <div className="absolute top-3 right-3 bg-white text-[#2e58b8] text-[10px] font-black px-2.5 py-0.5 rounded-full shadow-sm flex items-center gap-1 whitespace-nowrap shrink-0">
               <Sparkles className="w-3 h-3" />
-              <span>{activeAnime.id === 'naruto' ? 'الأنمي الأسطوري' : 'أنمي مميز'}</span>
+              <span>{activeAnime.id === 'naruto' ? 'أنمي أسطوري' : 'أنمي مميز'}</span>
             </div>
 
-            <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/30">
-              <div className="w-14 h-14 rounded-full bg-rose-600/90 text-white flex items-center justify-center shadow-2xl">
-                <Play className="w-7 h-7 fill-white translate-x-0.5" />
+            <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-[#162b63]/20">
+              <div className="w-14 h-14 rounded-full bg-white text-[#2e58b8] flex items-center justify-center shadow-xl">
+                <Play className="w-6 h-6 fill-[#2e58b8] translate-x-0.5" />
               </div>
             </div>
           </div>
 
-          {/* Details & Info */}
-          <div className="flex-1 text-right flex flex-col justify-between h-full space-y-4">
+          <div className="flex-1 text-right flex flex-col justify-between space-y-4 min-w-0">
             <div>
               <div className="flex flex-wrap items-center gap-2 mb-2">
-                <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-rose-600 text-white">
+                <span className="text-xs font-bold px-3 py-0.5 rounded-full bg-white text-[#2e58b8] whitespace-nowrap shrink-0">
                   {activeAnime.genres[0]}
                 </span>
-                <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-neutral-800 text-amber-400 border border-neutral-700 flex items-center gap-1">
-                  <Star className="w-3.5 h-3.5 fill-amber-400" />
+                <span className="text-xs px-3 py-0.5 rounded-full glass-pill text-amber-200 font-bold flex items-center gap-1 whitespace-nowrap shrink-0 tabular-nums">
+                  <Star className="w-3.5 h-3.5 fill-amber-200" />
                   <span>{activeAnime.rating}</span>
                 </span>
-                <span className="text-xs font-mono px-2.5 py-0.5 rounded-full bg-neutral-800 text-neutral-300">
-                  {activeAnime.episodesCount} حلقة ({activeAnime.seasons.length} مواسم)
+                <span className="text-xs px-3 py-0.5 rounded-full glass-pill text-white whitespace-nowrap shrink-0 tabular-nums">
+                  {activeAnime.seasons.length} {activeAnime.seasons.length === 1 ? 'موسم' : 'مواسم'} · {activeAnime.episodesCount} حلقة
                 </span>
-                <span className="text-xs text-neutral-400 font-mono">
+                <span className="text-xs text-white/85 whitespace-nowrap shrink-0">
                   {activeAnime.dubStudio}
                 </span>
               </div>
 
-              <h2 className="text-2xl sm:text-4xl font-black text-white tracking-tight mb-1">
+              <h2 className="text-2xl sm:text-4xl font-black text-white tracking-tight mb-1 drop-shadow-sm">
                 {activeAnime.title}
               </h2>
-              <p className="text-xs sm:text-sm font-mono text-rose-400/90 mb-3" dir="ltr">
+              <p className="text-xs sm:text-sm font-mono text-white/85 mb-3" dir="ltr">
                 {activeAnime.originalTitle}
               </p>
 
-              <p className="text-xs sm:text-sm text-neutral-300 leading-relaxed max-w-3xl mb-4">
+              <p className="text-xs sm:text-sm text-white/95 leading-relaxed max-w-3xl mb-4">
                 {activeAnime.synopsis}
               </p>
 
-              <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-400">
-                <span className="font-bold text-white">التصنيفات:</span>
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-white">
+                <span className="font-bold">التصنيفات:</span>
                 {activeAnime.genres.map((g, idx) => (
                   <span
                     key={idx}
-                    className="px-2 py-0.5 rounded-lg bg-neutral-800/80 text-neutral-300 border border-neutral-700 text-[11px]"
+                    className="px-2.5 py-0.5 rounded-full bg-white/18 border border-white/30 text-white text-[11px] whitespace-nowrap shrink-0"
                   >
                     {g}
                   </span>
@@ -298,65 +303,63 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
               </div>
             </div>
 
-            {/* Quick Actions */}
-            <div className="pt-4 border-t border-neutral-800/80 flex flex-wrap items-center gap-3">
+            <div className="pt-4 border-t border-white/25 flex flex-wrap items-center gap-2.5">
               <button
                 onClick={() => onPlayEpisode(firstPlayableEpisode, activeAnime)}
-                className="px-5 py-2.5 bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs sm:text-sm rounded-xl shadow-lg shadow-rose-950 flex items-center gap-2 transition-all cursor-pointer hover:scale-105 active:scale-95"
+                className="px-5 py-2.5 bg-white hover:bg-blue-50 text-[#1b3268] font-black text-xs sm:text-sm rounded-full shadow-sm flex items-center gap-2 transition-all cursor-pointer active:scale-95 whitespace-nowrap shrink-0"
               >
-                <Play className="w-4 h-4 fill-white" />
+                <Play className="w-4 h-4 fill-[#1b3268]" />
                 <span>مشاهدة الحلقة الأولى الآن</span>
               </button>
 
               <button
                 onClick={() => onSelectSeries(activeAnime)}
-                className="px-4 py-2.5 bg-neutral-800 hover:bg-neutral-750 text-white font-bold text-xs sm:text-sm rounded-xl border border-neutral-700 flex items-center gap-1.5 transition-colors cursor-pointer"
+                className="px-5 py-2.5 glass-pill glass-pill-hover text-white font-bold text-xs sm:text-sm rounded-full flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
-                <Layers className="w-4 h-4 text-rose-400" />
-                <span>عرض المواسم والحلقات الـ {activeAnime.episodesCount} كاملة</span>
+                <Layers className="w-4 h-4" />
+                <span>المواسم والحلقات ({activeAnime.episodesCount})</span>
               </button>
             </div>
           </div>
         </div>
       </div>
 
-      {/* Episodes Navigation Grid with Season Switcher */}
-      <div className="space-y-6">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-neutral-800 pb-4 gap-3">
+      {/* Episodes Grid */}
+      <div className="space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between border-b border-white/30 pb-3 gap-2">
           <div>
-            <h3 className="text-xl sm:text-2xl font-black text-white flex items-center gap-2">
-              <Layers className="w-5 h-5 text-rose-500" />
+            <h3 className="text-xl sm:text-2xl font-black text-white flex items-center gap-2 drop-shadow-sm">
+              <Layers className="w-5 h-5" />
               <span>
                 حلقات {activeAnime.title} {currentSeason ? `- ${currentSeason.title}` : ''}
               </span>
             </h3>
-            <p className="text-xs text-neutral-400 mt-1">
-              جميع الحلقات مجهزة وجاهزة للربط المباشر بروابط Google Drive أو المشاهدة السحابية الفورية.
+            <p className="text-xs text-white/85 mt-1">
+              جميع الحلقات جاهزة للمشاهدة الفورية عبر NexStream أو Google Drive.
             </p>
           </div>
-          <span className="text-xs font-mono text-neutral-400">
+          <span className="text-xs font-bold text-white/90 whitespace-nowrap shrink-0 tabular-nums">
             {displayedEpisodes.length} حلقة معروضة
           </span>
         </div>
 
-        {/* Season Selector Tabs (if multiple seasons exist) */}
         {activeAnime.seasons && activeAnime.seasons.length > 1 && (
-          <div className="flex items-center gap-2 overflow-x-auto pb-2">
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
             {activeAnime.seasons.map((season, sIdx) => {
               const isSeasonActive = selectedSeasonIdx === sIdx;
               return (
                 <button
                   key={season.id}
                   onClick={() => setSelectedSeasonIdx(sIdx)}
-                  className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer flex items-center gap-1.5 ${
+                  className={`px-4 py-2 rounded-full text-xs font-bold transition-all shrink-0 whitespace-nowrap cursor-pointer flex items-center gap-1.5 border ${
                     isSeasonActive
-                      ? 'bg-rose-600 text-white border border-rose-500 shadow'
-                      : 'bg-neutral-900 text-neutral-300 hover:bg-neutral-850 border border-neutral-800'
+                      ? 'bg-white text-[#2e58b8] border-white shadow-sm'
+                      : 'glass-pill glass-pill-hover text-white'
                   }`}
                 >
-                  <Flame className="w-3.5 h-3.5 text-rose-300" />
+                  <Flame className="w-3.5 h-3.5" />
                   <span>الموسم {season.seasonNumber}</span>
-                  <span className="text-[10px] opacity-75 font-mono">
+                  <span className="text-[10px] opacity-85 tabular-nums whitespace-nowrap shrink-0">
                     ({season.episodesCount} حلقة)
                   </span>
                 </button>
@@ -365,7 +368,6 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
           </div>
         )}
 
-        {/* Episodes Grid */}
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
           {displayedEpisodes.map((ep) => {
             const custom = getCustomEpisodeSource(ep.id);
@@ -375,58 +377,65 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
               <div
                 key={ep.id}
                 onClick={() => onPlayEpisode(ep, activeAnime)}
-                className="group relative bg-neutral-900 border border-neutral-800 hover:border-rose-500/50 rounded-2xl p-3 flex flex-col justify-between transition-all duration-300 hover:shadow-xl hover:shadow-rose-950/20 cursor-pointer"
+                className="group relative glass-azure-panel hover:border-white rounded-[20px] p-3 flex flex-col justify-between transition-all duration-200 hover:-translate-y-0.5 cursor-pointer"
               >
                 <div>
-                  {/* Thumbnail Image */}
-                  <div className="relative aspect-video rounded-xl overflow-hidden bg-neutral-950 mb-2.5">
+                  <div className="relative aspect-video rounded-2xl overflow-hidden bg-[#3c73c4]/40 mb-2.5">
                     <img
                       src={ep.thumbnail || activeAnime.coverImage}
                       alt={ep.title}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                       referrerPolicy="no-referrer"
                     />
-                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent" />
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#162b63]/75 via-transparent to-transparent" />
 
-                    <div className="absolute top-2 right-2 bg-rose-600/90 text-white font-mono text-[10px] font-bold px-2 py-0.5 rounded-md">
+                    <div className="absolute top-2 right-2 bg-white text-[#2e58b8] text-[10px] font-black px-2 py-0.5 rounded-full whitespace-nowrap shrink-0 tabular-nums">
                       الحلقة {ep.episodeNumber}
                     </div>
 
-                    <div className="absolute bottom-2 left-2 text-[10px] font-mono text-neutral-300 bg-black/70 px-1.5 py-0.5 rounded">
+                    <div className="absolute bottom-2 left-2 text-[10px] font-mono text-white glass-pill px-2 py-0.5 rounded-full whitespace-nowrap shrink-0 tabular-nums">
                       {ep.duration}
                     </div>
 
-                    <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/20">
-                      <div className="w-10 h-10 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-lg">
-                        <Play className="w-5 h-5 fill-white translate-x-0.5" />
+                    <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-[#162b63]/20">
+                      <div className="w-10 h-10 rounded-full bg-white text-[#2e58b8] flex items-center justify-center shadow-lg">
+                        <Play className="w-5 h-5 fill-[#2e58b8] translate-x-0.5" />
                       </div>
                     </div>
                   </div>
 
-                  {/* Title & Description */}
-                  <h4 className="text-sm font-bold text-white group-hover:text-rose-400 transition-colors line-clamp-1 mb-1">
+                  <h4 className="text-sm font-black text-white line-clamp-1 mb-1">
                     {ep.title}
                   </h4>
-                  <p className="text-xs text-neutral-400 line-clamp-2 leading-relaxed mb-3">
+                  <p className="text-xs text-white/85 line-clamp-2 leading-relaxed mb-3">
                     {ep.description}
                   </p>
                 </div>
 
-                {/* Footer Tag */}
-                <div className="pt-2 border-t border-neutral-800 flex items-center justify-between text-[11px]">
+                <div className="pt-2 border-t border-white/25 flex items-center justify-between gap-2 text-[11px]">
                   {hasDrive ? (
-                    <span className="text-emerald-400 font-bold flex items-center gap-1 font-mono">
+                    <span className="text-emerald-200 font-bold flex items-center gap-1 whitespace-nowrap shrink-0">
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>متوفر عبر Drive</span>
+                      <span>Drive</span>
+                    </span>
+                  ) : isEpisodePlayableViaNexstream(
+                      ep,
+                      activeAnime,
+                      activeAnime.tmdbId,
+                      currentSeason?.seasonNumber || 1
+                    ) ? (
+                    <span className="text-white font-bold flex items-center gap-1 whitespace-nowrap shrink-0">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-200" />
+                      <span>NexStream</span>
                     </span>
                   ) : (
-                    <span className="text-amber-400/90 font-medium flex items-center gap-1">
+                    <span className="text-amber-200 font-medium flex items-center gap-1 whitespace-nowrap shrink-0">
                       <Clock className="w-3 h-3" />
-                      <span>جاهز للربط الفوري</span>
+                      <span>جاهز للربط</span>
                     </span>
                   )}
 
-                  <span className="text-rose-400 font-bold group-hover:underline flex items-center gap-0.5">
+                  <span className="text-white font-extrabold flex items-center gap-0.5 whitespace-nowrap shrink-0">
                     <span>تشغيل</span>
                     <ChevronLeft className="w-3 h-3" />
                   </span>
@@ -438,20 +447,19 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
       </div>
 
       {/* Anime Catalog Grid */}
-      <div className="space-y-6 pt-6 border-t border-neutral-800">
-        <div className="flex items-center justify-between border-b border-neutral-800 pb-4">
-          <h3 className="text-xl sm:text-2xl font-black text-white flex items-center gap-2">
-            <Tv className="w-5 h-5 text-rose-500" />
+      <div className="space-y-5 pt-4 border-t border-white/30">
+        <div className="flex items-center justify-between pb-2">
+          <h3 className="text-xl sm:text-2xl font-black text-white flex items-center gap-2 drop-shadow-sm">
+            <Tv className="w-5 h-5" />
             <span>كتالوج مسلسلات الأنمي الكامل</span>
           </h3>
-          <span className="text-xs font-mono text-neutral-400">
+          <span className="text-xs font-bold text-white/90 whitespace-nowrap shrink-0 tabular-nums">
             {filteredAnime.length} أعمال
           </span>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 sm:gap-5">
           {filteredAnime.map((anime) => {
-            const ep = anime.episodes[0] || anime.seasons[0]?.episodes[0];
             const isCurrentlySelected = activeAnime.id === anime.id;
 
             return (
@@ -462,51 +470,51 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
                   setSelectedSeasonIdx(0);
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
-                className={`group relative bg-neutral-900 border rounded-3xl overflow-hidden p-4 flex flex-col justify-between transition-all duration-300 hover:shadow-2xl cursor-pointer ${
+                className={`group relative rounded-[24px] overflow-hidden p-3.5 flex flex-col justify-between transition-all duration-200 cursor-pointer ${
                   isCurrentlySelected
-                    ? 'border-rose-500 ring-1 ring-rose-500/50 shadow-rose-950/30'
-                    : 'border-neutral-800 hover:border-rose-500/50'
+                    ? 'glass-indigo-panel border-white ring-2 ring-white/50'
+                    : 'glass-card-surface hover:border-white hover:-translate-y-0.5'
                 }`}
               >
                 <div>
-                  <div className="relative aspect-[16/10] rounded-2xl overflow-hidden bg-neutral-950 mb-3">
+                  <div className="relative aspect-[16/10] rounded-2xl overflow-hidden bg-[#3c73c4]/40 mb-3">
                     <img
                       src={anime.coverImage}
                       alt={anime.title}
                       className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                       referrerPolicy="no-referrer"
                     />
-                    <div className="absolute inset-0 bg-gradient-to-t from-neutral-950 via-transparent to-transparent" />
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#162b63]/75 via-transparent to-transparent" />
 
-                    <div className="absolute top-3 right-3 bg-rose-600 text-white font-mono text-[10px] font-black px-2 py-0.5 rounded-full">
+                    <div className="absolute top-2.5 right-2.5 bg-white text-[#2e58b8] text-[10px] font-black px-2.5 py-0.5 rounded-full whitespace-nowrap shrink-0 tabular-nums">
                       {anime.episodesCount} حلقة
                     </div>
 
-                    <div className="absolute top-3 left-3 bg-neutral-900/90 text-amber-400 font-mono text-[10px] font-bold px-2 py-0.5 rounded-full flex items-center gap-1">
-                      <Star className="w-3 h-3 fill-amber-400" />
+                    <div className="absolute top-2.5 left-2.5 glass-pill text-amber-200 text-[10px] font-bold px-2.5 py-0.5 rounded-full flex items-center gap-1 whitespace-nowrap shrink-0 tabular-nums">
+                      <Star className="w-3 h-3 fill-amber-200" />
                       <span>{anime.rating}</span>
                     </div>
 
-                    <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-black/30">
-                      <div className="w-12 h-12 rounded-full bg-rose-600 text-white flex items-center justify-center shadow-xl">
-                        <Play className="w-6 h-6 fill-white translate-x-0.5" />
+                    <div className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity bg-[#162b63]/20">
+                      <div className="w-12 h-12 rounded-full bg-white text-[#2e58b8] flex items-center justify-center shadow-xl">
+                        <Play className="w-6 h-6 fill-[#2e58b8] translate-x-0.5" />
                       </div>
                     </div>
                   </div>
 
-                  <h4 className="text-lg font-black text-white group-hover:text-rose-400 transition-colors line-clamp-1 mb-1">
+                  <h4 className="text-base font-black text-white line-clamp-1 mb-1">
                     {anime.title}
                   </h4>
-                  <p className="text-xs text-neutral-400 line-clamp-2 leading-relaxed mb-4">
+                  <p className="text-xs text-white/85 line-clamp-2 leading-relaxed mb-3">
                     {anime.synopsis}
                   </p>
                 </div>
 
-                <div className="pt-3 border-t border-neutral-800 flex items-center justify-between text-xs">
-                  <span className="text-neutral-400 font-mono text-[11px]">
+                <div className="pt-2.5 border-t border-white/25 flex items-center justify-between text-xs gap-2">
+                  <span className="text-white/85 text-[11px] truncate">
                     {anime.dubStudio.split('/')[0].trim()}
                   </span>
-                  <span className="text-rose-400 font-bold flex items-center gap-1 group-hover:underline">
+                  <span className="text-white font-extrabold flex items-center gap-1 whitespace-nowrap shrink-0">
                     <span>تصفح الحلقات</span>
                     <ChevronLeft className="w-3.5 h-3.5" />
                   </span>

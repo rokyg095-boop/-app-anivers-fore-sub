@@ -177,6 +177,8 @@ export interface CustomEpisodeConfig {
   accountLabel?: string;
   backupDriveLinks?: BackupDriveLink[];
   subtitles?: SubtitleTrack[];
+  infoHash?: string;
+  fileIndex?: number | null;
   updatedAt?: string;
 }
 
@@ -241,12 +243,29 @@ function readLocalStorageSources(): Record<string, CustomEpisodeConfig> {
   }
 }
 
+const MAX_LOCAL_SOURCES_CHARS = 1_000_000;
+
 function writeLocalStorageSources(data: Record<string, CustomEpisodeConfig>): void {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(CUSTOM_SOURCES_STORAGE_KEY, JSON.stringify(data));
+    const serialized = JSON.stringify(data);
+    if (serialized.length > MAX_LOCAL_SOURCES_CHARS) {
+      localStorage.removeItem(CUSTOM_SOURCES_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(CUSTOM_SOURCES_STORAGE_KEY, serialized);
   } catch (e) {
-    console.error('Failed to mirror episode sources to localStorage:', e);
+    const isQuota =
+      e instanceof DOMException &&
+      (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED');
+    try {
+      localStorage.removeItem(CUSTOM_SOURCES_STORAGE_KEY);
+    } catch {
+      // ignore storage cleanup errors
+    }
+    if (!isQuota) {
+      console.warn('Could not cache episode sources locally (cloud sync remains active):', e);
+    }
   }
 }
 
@@ -302,12 +321,26 @@ function sanitizeEpisodeConfigForBlueprint(config: CustomEpisodeConfig): CustomE
       }))
     : [];
 
+  const rawHash = typeof config.infoHash === 'string' ? config.infoHash.trim().toLowerCase() : '';
+  const infoHash = /^[a-f0-9]{40}$/.test(rawHash) ? rawHash : '';
+  const rawFileIndex = config.fileIndex;
+  const fileIndex =
+    rawFileIndex !== undefined &&
+    rawFileIndex !== null &&
+    Number.isInteger(Number(rawFileIndex)) &&
+    Number(rawFileIndex) >= 0 &&
+    Number(rawFileIndex) <= 5000
+      ? Number(rawFileIndex)
+      : null;
+
   return {
     driveLink,
     videoUrl: videoUrl || driveLink,
     accountLabel,
     backupDriveLinks,
     subtitles,
+    infoHash,
+    fileIndex,
     updatedAt: config.updatedAt || new Date().toISOString(),
   };
 }
@@ -321,6 +354,16 @@ function docDataToCustomConfig(data: Record<string, unknown>): CustomEpisodeConf
     isoUpdatedAt = rawUpdatedAt;
   }
 
+  const rawHash = typeof data.infoHash === 'string' ? data.infoHash.trim().toLowerCase() : '';
+  const infoHash = /^[a-f0-9]{40}$/.test(rawHash) ? rawHash : '';
+  const fileIndex =
+    typeof data.fileIndex === 'number' &&
+    Number.isInteger(data.fileIndex) &&
+    data.fileIndex >= 0 &&
+    data.fileIndex <= 5000
+      ? data.fileIndex
+      : null;
+
   return {
     driveLink: typeof data.driveLink === 'string' ? data.driveLink : '',
     videoUrl: typeof data.videoUrl === 'string' ? data.videoUrl : '',
@@ -329,6 +372,8 @@ function docDataToCustomConfig(data: Record<string, unknown>): CustomEpisodeConf
       ? (data.backupDriveLinks as BackupDriveLink[])
       : [],
     subtitles: Array.isArray(data.subtitles) ? (data.subtitles as SubtitleTrack[]) : [],
+    infoHash,
+    fileIndex,
     updatedAt: isoUpdatedAt,
   };
 }
@@ -494,6 +539,8 @@ async function upsertEpisodeSourceInCloud(
         accountLabel: sanitized.accountLabel || '',
         backupDriveLinks: sanitized.backupDriveLinks || [],
         subtitles: sanitized.subtitles || [],
+        infoHash: sanitized.infoHash || '',
+        fileIndex: sanitized.fileIndex ?? null,
         updatedByUid: user.uid,
         updatedAt: serverTimestamp(),
       });
@@ -509,6 +556,8 @@ async function upsertEpisodeSourceInCloud(
         accountLabel: sanitized.accountLabel || '',
         backupDriveLinks: sanitized.backupDriveLinks || [],
         subtitles: sanitized.subtitles || [],
+        infoHash: sanitized.infoHash || '',
+        fileIndex: sanitized.fileIndex ?? null,
         isPublic: true,
         updatedByUid: user.uid,
         createdAt: serverTimestamp(),
