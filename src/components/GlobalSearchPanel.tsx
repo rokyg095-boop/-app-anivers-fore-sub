@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Search,
   X,
@@ -9,48 +9,47 @@ import {
   MonitorPlay,
   Volume2,
   SlidersHorizontal,
+  Sparkles,
+  Loader2,
 } from 'lucide-react';
-import { COMICS_DATA, Comic, DubSeries } from '../data/mockData';
-import { getAllEffectiveMediaWorks } from '../utils/catalogOverrides';
+import { Comic, DubSeries } from '../data/mockData';
+import { CUSTOM_WORKS_UPDATED_EVENT } from '../utils/customWorks';
+import { CATALOG_OVERRIDES_UPDATED_EVENT } from '../utils/catalogOverrides';
+import {
+  buildLocalAndCachedUnifiedCatalog,
+  mergeAndDeduplicateEntries,
+  prefetchTmdbSeedFeedsOnce,
+  searchTmdbUnifiedWithCache,
+  TMDB_CACHE_UPDATED_EVENT,
+  UnifiedSearchEntry,
+  UnifiedSectionType,
+} from '../utils/unifiedSearch';
 import { NavTabType } from './Navbar';
 
-type SectionFilter = 'all' | 'anime' | 'movie' | 'tv' | 'dubbed' | 'comics';
+type SectionFilter = 'all' | UnifiedSectionType;
 
 const SECTION_LABELS: { id: SectionFilter; label: string }[] = [
   { id: 'all', label: 'الكل' },
-  { id: 'anime', label: 'الأنمي' },
+  { id: 'animation_movies', label: 'أفلام الأنميشن' },
   { id: 'movie', label: 'الأفلام' },
   { id: 'tv', label: 'المسلسلات التلفزيونية' },
+  { id: 'anime', label: 'الأنمي' },
   { id: 'dubbed', label: 'الأنميشن والكرتون' },
   { id: 'comics', label: 'الكوميكس' },
 ];
 
 const CORE_GENRES: string[] = [
+  'أنيميشن',
   'أكشن',
   'مغامرات',
   'فانتازيا',
   'دراما',
+  'عائلي',
   'خيال علمي',
   'غموض',
   'كوميديا',
   'رعب نفسي',
 ];
-
-interface UnifiedResultItem {
-  id: string;
-  kind: 'media' | 'comic';
-  section: Exclude<SectionFilter, 'all'>;
-  sectionLabel: string;
-  title: string;
-  originalTitle: string;
-  coverImage: string;
-  genres: string[];
-  rating: number;
-  metaText: string;
-  synopsis: string;
-  mediaSeries?: DubSeries;
-  comic?: Comic;
-}
 
 interface GlobalSearchPanelProps {
   onSelectMedia: (series: DubSeries) => void;
@@ -72,62 +71,89 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
   const [query, setQuery] = useState<string>(initialQuery);
   const [sectionFilter, setSectionFilter] = useState<SectionFilter>('all');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
+  const [catalogTick, setCatalogTick] = useState<number>(0);
+  const [seedTmdbItems, setSeedTmdbItems] = useState<UnifiedSearchEntry[]>([]);
+  const [remoteSearchItems, setRemoteSearchItems] = useState<UnifiedSearchEntry[]>([]);
+  const [remoteSearching, setRemoteSearching] = useState<boolean>(false);
 
-  const allItems = useMemo<UnifiedResultItem[]>(() => {
-    const mediaWorks = getAllEffectiveMediaWorks();
-    const mappedMedia: UnifiedResultItem[] = mediaWorks.map((series) => {
-      const sec: Exclude<SectionFilter, 'all' | 'comics'> =
-        series.category === 'anime' ||
-        series.category === 'movie' ||
-        series.category === 'tv'
-          ? series.category
-          : 'dubbed';
-      const sectionLabel =
-        sec === 'anime'
-          ? 'الأنمي'
-          : sec === 'movie'
-          ? 'الأفلام'
-          : sec === 'tv'
-          ? 'المسلسلات التلفزيونية'
-          : 'الأنميشن والكرتون';
-      const metaText =
-        sec === 'movie'
-          ? 'فيلم كامل'
-          : `${series.seasons.length} ${series.seasons.length === 1 ? 'موسم' : 'مواسم'} · ${series.episodesCount} حلقة`;
-
-      return {
-        id: series.id,
-        kind: 'media',
-        section: sec,
-        sectionLabel,
-        title: series.title,
-        originalTitle: series.originalTitle || '',
-        coverImage: series.coverImage,
-        genres: series.genres || [],
-        rating: series.rating || 0,
-        metaText,
-        synopsis: series.synopsis || '',
-        mediaSeries: series,
-      };
-    });
-
-    const mappedComics: UnifiedResultItem[] = COMICS_DATA.map((comic) => ({
-      id: `comic-${comic.id}`,
-      kind: 'comic',
-      section: 'comics',
-      sectionLabel: 'الكوميكس',
-      title: comic.title,
-      originalTitle: comic.originalTitle || '',
-      coverImage: comic.coverImage,
-      genres: comic.genres || [],
-      rating: comic.rating || 0,
-      metaText: `${comic.chapters.length} فصول · ${comic.status}`,
-      synopsis: comic.synopsis || '',
-      comic,
-    }));
-
-    return [...mappedMedia, ...mappedComics];
+  // Refresh local & TMDB cached catalog whenever custom works, catalog overrides, or TMDB caches update
+  useEffect(() => {
+    const refresh = () => setCatalogTick((t) => t + 1);
+    window.addEventListener(CUSTOM_WORKS_UPDATED_EVENT, refresh);
+    window.addEventListener(CATALOG_OVERRIDES_UPDATED_EVENT, refresh);
+    window.addEventListener(TMDB_CACHE_UPDATED_EVENT, refresh);
+    return () => {
+      window.removeEventListener(CUSTOM_WORKS_UPDATED_EVENT, refresh);
+      window.removeEventListener(CATALOG_OVERRIDES_UPDATED_EVENT, refresh);
+      window.removeEventListener(TMDB_CACHE_UPDATED_EVENT, refresh);
+    };
   }, []);
+
+  // Warm TMDB discover seed feeds once per session (served via server disk/RAM cache)
+  useEffect(() => {
+    let cancelled = false;
+    void prefetchTmdbSeedFeedsOnce().then((items) => {
+      if (!cancelled && items.length > 0) {
+        setSeedTmdbItems(items);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Debounced server-side TMDB search when query >= 2 chars (with client localStorage cache)
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed.length < 2 || sectionFilter === 'comics') {
+      setRemoteSearchItems([]);
+      setRemoteSearching(false);
+      return;
+    }
+
+    const scope: 'multi' | 'movie' | 'tv' =
+      sectionFilter === 'movie' || sectionFilter === 'animation_movies'
+        ? 'movie'
+        : sectionFilter === 'tv' || sectionFilter === 'anime' || sectionFilter === 'dubbed'
+        ? 'tv'
+        : 'multi';
+
+    const controller = new AbortController();
+    setRemoteSearching(true);
+
+    const timer = window.setTimeout(() => {
+      void searchTmdbUnifiedWithCache(trimmed, scope, controller.signal)
+        .then((res) => {
+          if (!controller.signal.aborted) {
+            setRemoteSearchItems(res.items);
+          }
+        })
+        .catch(() => {
+          // Non-fatal: local + cached items remain visible
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setRemoteSearching(false);
+          }
+        });
+    }, 320);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [query, sectionFilter]);
+
+  const localAndCachedItems = useMemo<UnifiedSearchEntry[]>(() => {
+    void catalogTick;
+    const base = buildLocalAndCachedUnifiedCatalog({ includeComics: true });
+    return mergeAndDeduplicateEntries(base, seedTmdbItems);
+  }, [catalogTick, seedTmdbItems]);
+
+  const allItems = useMemo<UnifiedSearchEntry[]>(() => {
+    if (remoteSearchItems.length === 0) return localAndCachedItems;
+    return mergeAndDeduplicateEntries(localAndCachedItems, remoteSearchItems);
+  }, [localAndCachedItems, remoteSearchItems]);
 
   const allGenres = useMemo<string[]>(() => {
     const set = new Set<string>();
@@ -141,6 +167,11 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
     return Array.from(set);
   }, [allItems]);
 
+  const remoteMatchIdSet = useMemo(
+    () => new Set(remoteSearchItems.map((item) => item.id)),
+    [remoteSearchItems]
+  );
+
   const filteredItems = useMemo(() => {
     const q = query.trim().toLowerCase();
     return allItems.filter((item) => {
@@ -151,6 +182,7 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
         if (!hasGenre) return false;
       }
       if (!q) return true;
+      if (remoteMatchIdSet.has(item.id)) return true;
       return (
         item.title.toLowerCase().includes(q) ||
         item.originalTitle.toLowerCase().includes(q) ||
@@ -159,12 +191,12 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
         item.genres.some((g) => g.toLowerCase().includes(q))
       );
     });
-  }, [allItems, query, sectionFilter, selectedGenre]);
+  }, [allItems, query, sectionFilter, selectedGenre, remoteMatchIdSet]);
 
   const showResults =
     isModal || query.trim().length > 0 || sectionFilter !== 'all' || selectedGenre !== 'all';
 
-  const handleOpenItem = (item: UnifiedResultItem) => {
+  const handleOpenItem = (item: UnifiedSearchEntry) => {
     if (onCloseModal) onCloseModal();
     if (item.kind === 'comic' && item.comic) {
       onSelectComic(item.comic);
@@ -173,12 +205,13 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
     }
   };
 
-  const renderSectionIcon = (sec: Exclude<SectionFilter, 'all'>) => {
-    if (sec === 'anime') return <Tv className="w-3.5 h-3.5 text-white" />;
-    if (sec === 'movie') return <Film className="w-3.5 h-3.5 text-white" />;
-    if (sec === 'tv') return <MonitorPlay className="w-3.5 h-3.5 text-white" />;
-    if (sec === 'comics') return <BookOpen className="w-3.5 h-3.5 text-white" />;
-    return <Volume2 className="w-3.5 h-3.5 text-white" />;
+  const renderSectionIcon = (sec: UnifiedSectionType) => {
+    if (sec === 'animation_movies') return <Sparkles className="w-3.5 h-3.5 text-white shrink-0" />;
+    if (sec === 'anime') return <Tv className="w-3.5 h-3.5 text-white shrink-0" />;
+    if (sec === 'movie') return <Film className="w-3.5 h-3.5 text-white shrink-0" />;
+    if (sec === 'tv') return <MonitorPlay className="w-3.5 h-3.5 text-white shrink-0" />;
+    if (sec === 'comics') return <BookOpen className="w-3.5 h-3.5 text-white shrink-0" />;
+    return <Volume2 className="w-3.5 h-3.5 text-white shrink-0" />;
   };
 
   return (
@@ -191,7 +224,7 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="ابحث عن فيلم، أنمي، مسلسل تلفزيوني، كوميكس، أو تصنيف..."
+            placeholder="ابحث عن فيلم، فيلم أنميشن، مسلسل، أنمي، أو كوميكس..."
             autoFocus={isModal}
             className="w-full min-h-[44px] glass-pill rounded-full py-2.5 pr-10 pl-10 text-xs sm:text-sm text-white placeholder:text-white/75 focus:outline-none focus:border-white/70 transition-colors"
           />
@@ -287,50 +320,75 @@ export const GlobalSearchPanel: React.FC<GlobalSearchPanelProps> = ({
       {/* Results List */}
       {showResults && (
         <div className="pt-2 space-y-3">
-          <div className="flex items-center justify-between text-xs text-white/90 border-b border-white/25 pb-2">
-            <span className="font-semibold">
-              نتائج البحث ({filteredItems.length})
-              {selectedGenre !== 'all' ? ` · تصنيف: ${selectedGenre}` : ''}
-            </span>
-            {sectionFilter === 'tv' && filteredItems.length === 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white/90 border-b border-white/25 pb-2">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold tabular-nums whitespace-nowrap shrink-0">
+                نتائج البحث الموحّد ({filteredItems.length})
+              </span>
+              {selectedGenre !== 'all' && (
+                <span className="text-sky-100 whitespace-nowrap shrink-0">
+                  · تصنيف: {selectedGenre}
+                </span>
+              )}
+              {remoteSearching && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-sky-100 whitespace-nowrap shrink-0">
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                  <span>جاري البحث في TMDB...</span>
+                </span>
+              )}
+            </div>
+
+            {filteredItems.length === 0 && !remoteSearching && (sectionFilter === 'tv' || sectionFilter === 'animation_movies' || sectionFilter === 'movie') && (
               <button
                 type="button"
                 onClick={() => {
                   if (onCloseModal) onCloseModal();
-                  onNavigateTab('tv');
+                  onNavigateTab(sectionFilter === 'tv' ? 'tv' : 'movies');
                 }}
-                className="text-white underline font-bold cursor-pointer"
+                className="text-white underline font-bold cursor-pointer whitespace-nowrap shrink-0"
               >
-                الانتقال إلى قسم المسلسلات التلفزيونية
+                {sectionFilter === 'tv'
+                  ? 'الانتقال إلى قسم المسلسلات التلفزيونية'
+                  : 'الانتقال إلى قسم الأفلام وأفلام الأنميشن'}
               </button>
             )}
           </div>
 
-          {filteredItems.length === 0 ? (
+          {filteredItems.length === 0 && !remoteSearching ? (
             <div className="p-6 rounded-2xl bg-white/14 border border-white/28 text-center text-xs text-white/90">
-              لم يتم العثور على أعمال مطابقة لبحثك أو التصنيف المختار حالياً.
+              لم يتم العثور على أعمال مطابقة لبحثك في الأعمال المحلية أو TMDB حالياً.
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {filteredItems.map((item) => (
+              {filteredItems.slice(0, 96).map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => handleOpenItem(item)}
                   className="text-right p-2.5 rounded-2xl bg-white/16 hover:bg-white/28 border border-white/30 hover:border-white/65 flex items-center gap-3 transition-all cursor-pointer group backdrop-blur-md"
                 >
-                  <img
-                    src={item.coverImage}
-                    alt={item.title}
-                    className="w-13 h-[74px] object-cover rounded-xl shrink-0 bg-white/20 border border-white/35"
-                    referrerPolicy="no-referrer"
-                  />
+                  {item.coverImage ? (
+                    <img
+                      src={item.coverImage}
+                      alt={item.title}
+                      className="w-13 h-[74px] object-cover rounded-xl shrink-0 bg-white/20 border border-white/35"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <div className="w-13 h-[74px] rounded-xl shrink-0 bg-[#1a3e88]/45 border border-white/35 flex items-center justify-center">
+                      {renderSectionIcon(item.section)}
+                    </div>
+                  )}
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center gap-1.5 text-[10px] text-white/90 mb-1">
                       {renderSectionIcon(item.section)}
                       <span className="font-bold whitespace-nowrap shrink-0">{item.sectionLabel}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums whitespace-nowrap shrink-0 truncate">{item.metaText}</span>
+                      <span className="px-1.5 py-0.2 rounded-full bg-white/18 border border-white/25 text-[9px] font-bold text-white whitespace-nowrap shrink-0">
+                        {item.sourceBadge}
+                      </span>
+                      <span className="tabular-nums whitespace-nowrap shrink-0 truncate opacity-85">
+                        {item.metaText}
+                      </span>
                     </div>
                     <h4 className="text-xs sm:text-sm font-black text-white truncate">
                       {item.title}

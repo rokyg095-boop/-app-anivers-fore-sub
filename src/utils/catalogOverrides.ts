@@ -231,10 +231,25 @@ function docToSeasonOverride(
 }
 
 export async function syncCatalogOverridesFromCloud(
-  options: { forceRefresh?: boolean } = {}
+  options: { forceRefresh?: boolean; includeFirestore?: boolean } = {}
 ): Promise<void> {
   if (typeof window === 'undefined') return;
   const forceRefresh = Boolean(options.forceRefresh);
+  const includeFirestore = Boolean(options.includeFirestore);
+
+  if (!includeFirestore) {
+    // Default path (boot / navigation): stay purely on localStorage/in-memory cache with 0 Firestore reads.
+    inMemoryCatalogOverrides = {
+      ...readLocalJson(CATALOG_OVERRIDES_STORAGE_KEY, {}),
+      ...inMemoryCatalogOverrides,
+    };
+    inMemorySeasonOverrides = {
+      ...readLocalJson(SEASON_OVERRIDES_STORAGE_KEY, {}),
+      ...inMemorySeasonOverrides,
+    };
+    return;
+  }
+
   const hasCachedOverrides =
     Object.keys(inMemoryCatalogOverrides).length > 0 ||
     Object.keys(inMemorySeasonOverrides).length > 0;
@@ -284,20 +299,19 @@ export async function syncCatalogOverridesFromCloud(
         nextSeasons[docSnap.id] = docToSeasonOverride(docSnap.id, docSnap.data());
       });
 
-      const isAdmin = isVerifiedAdminUser(auth.currentUser);
-      if (Object.keys(nextCatalog).length > 0 || Object.keys(inMemoryCatalogOverrides).length === 0 || isAdmin) {
-        inMemoryCatalogOverrides = nextCatalog;
-        writeLocalJson(CATALOG_OVERRIDES_STORAGE_KEY, nextCatalog);
+      if (Object.keys(nextCatalog).length > 0) {
+        inMemoryCatalogOverrides = { ...inMemoryCatalogOverrides, ...nextCatalog };
+        writeLocalJson(CATALOG_OVERRIDES_STORAGE_KEY, inMemoryCatalogOverrides);
       }
-      if (Object.keys(nextSeasons).length > 0 || Object.keys(inMemorySeasonOverrides).length === 0 || isAdmin) {
-        inMemorySeasonOverrides = nextSeasons;
-        writeLocalJson(SEASON_OVERRIDES_STORAGE_KEY, nextSeasons);
+      if (Object.keys(nextSeasons).length > 0) {
+        inMemorySeasonOverrides = { ...inMemorySeasonOverrides, ...nextSeasons };
+        writeLocalJson(SEASON_OVERRIDES_STORAGE_KEY, inMemorySeasonOverrides);
       }
       overridesLastSyncedAt = Date.now();
       writeLocalJson(CATALOG_OVERRIDES_META_KEY, { lastSyncedAt: overridesLastSyncedAt });
       dispatchOverridesUpdated();
     } catch (error) {
-      console.warn('Catalog overrides cloud sync skipped or failed (cache preserved):', error);
+      console.warn('Manual catalog overrides cloud sync skipped or failed (cache preserved):', error);
     } finally {
       inFlightOverridesSync = null;
     }
@@ -500,8 +514,14 @@ export function getEffectiveWorksByCategory(category: CustomWorkCategory): DubSe
       : category === 'tv'
       ? TV_SERIES_WORKS
       : DUBBED_WORKS;
-  const combined = [...builtIn, ...getCustomSeriesByCategory(category)];
-  return combined
+  const deduped = new Map<string, DubSeries>();
+  for (const item of builtIn) {
+    deduped.set(item.id, item);
+  }
+  for (const item of getCustomSeriesByCategory(category)) {
+    deduped.set(item.id, item);
+  }
+  return Array.from(deduped.values())
     .filter((s) => !isSeriesDeleted(s.id))
     .map(applyOverridesToSeries);
 }

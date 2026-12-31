@@ -21,7 +21,9 @@ import {
   AlertCircle,
   Loader2,
   Globe,
-  Users
+  Users,
+  Cast,
+  Copy
 } from 'lucide-react';
 import { DubEpisode } from '../data/mockData.ts';
 import {
@@ -116,6 +118,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
   const [playFeedback, setPlayFeedback] = useState<'play' | 'pause' | null>(null);
   const [viewportWidth, setViewportWidth] = useState<number>(0);
   const [viewportHeight, setViewportHeight] = useState<number>(0);
+  const [castNotice, setCastNotice] = useState<{
+    message: string;
+    copyUrl: string;
+    copied?: boolean;
+  } | null>(null);
+  const castNoticeTimerRef = useRef<number | null>(null);
 
   const isFullscreen = isNativeFullscreen || isPseudoFullscreen;
 
@@ -935,6 +943,85 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
     return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
   };
 
+  useEffect(() => {
+    return () => {
+      if (castNoticeTimerRef.current) {
+        window.clearTimeout(castNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showCastMessage = useCallback((message: string, copyUrl: string) => {
+    if (castNoticeTimerRef.current) {
+      window.clearTimeout(castNoticeTimerRef.current);
+    }
+    setCastNotice({ message, copyUrl, copied: false });
+    castNoticeTimerRef.current = window.setTimeout(() => {
+      setCastNotice(null);
+    }, 9000);
+  }, []);
+
+  const handleCastToTv = useCallback(async () => {
+    const fallbackPageUrl = typeof window !== 'undefined' ? window.location.href : '';
+    const activeTargetUrl = (() => {
+      if (playerEngine === 'nexstream' && nexstreamEmbedUrl) return nexstreamEmbedUrl;
+      if (playerEngine === 'embed' && driveEmbedUrl) return driveEmbedUrl;
+      if (streamUrl && typeof window !== 'undefined') {
+        try {
+          return new URL(streamUrl, window.location.origin).toString();
+        } catch {
+          return fallbackPageUrl;
+        }
+      }
+      return fallbackPageUrl;
+    })();
+
+    // 1. Try Remote Playback API first when native <video> stream is active
+    const videoEl = videoRef.current as
+      | (HTMLVideoElement & { remote?: { prompt?: () => Promise<void> } })
+      | null;
+
+    if (playerEngine === 'native' && videoEl?.remote && typeof videoEl.remote.prompt === 'function') {
+      try {
+        await videoEl.remote.prompt();
+        showCastMessage('تم فتح قائمة البث على أجهزة التلفاز القريبة.', activeTargetUrl);
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+        // Fall through to Presentation API / guidance
+      }
+    }
+
+    // 2. Fallback to Presentation API if available
+    const PresentationReq =
+      typeof window !== 'undefined'
+        ? (window as unknown as {
+            PresentationRequest?: new (urls: string[]) => { start: () => Promise<unknown> };
+          }).PresentationRequest
+        : undefined;
+
+    if (typeof PresentationReq === 'function' && activeTargetUrl) {
+      try {
+        const req = new PresentationReq([activeTargetUrl]);
+        await req.start();
+        showCastMessage('تم بدء البث إلى التلفاز بنجاح.', activeTargetUrl);
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+      }
+    }
+
+    // 3. Clear Arabic fallback guidance + one-tap copy URL for TV browser
+    showCastMessage(
+      'البث المباشر غير مدعوم لهذا المصدر، جرّب مشاركة الشاشة أو افتح الرابط في متصفح التلفاز',
+      activeTargetUrl || fallbackPageUrl
+    );
+  }, [playerEngine, nexstreamEmbedUrl, driveEmbedUrl, streamUrl, showCastMessage]);
+
   // Keyboard controls (Space, Arrow keys, F, M, C, Esc)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -985,14 +1072,14 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/95 backdrop-blur-xl overflow-hidden ${
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-[#102456]/75 backdrop-blur-2xl overflow-hidden ${
         isPseudoFullscreen ? 'p-0' : 'p-0 sm:p-4'
       }`}
       dir="rtl"
     >
       {/* Ambient Cinema Backdrop Glow */}
       {!isPseudoFullscreen && (
-        <div className="absolute inset-0 bg-radial from-rose-950/20 via-transparent to-black pointer-events-none" />
+        <div className="absolute inset-0 bg-radial from-sky-600/20 via-transparent to-[#0a1838] pointer-events-none" />
       )}
 
       {/* Main Cinema Container */}
@@ -1000,7 +1087,7 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         className={
           isPseudoFullscreen
             ? 'relative w-full h-[100dvh] bg-black flex flex-col overflow-hidden'
-            : `relative w-full h-[100dvh] sm:h-auto bg-neutral-950 border border-neutral-800/80 rounded-none sm:rounded-3xl overflow-hidden shadow-[0_0_100px_rgba(0,0,0,0.9)] flex flex-col my-auto ${
+            : `relative w-full h-[100dvh] sm:h-auto glass-modal-panel rounded-none sm:rounded-[32px] overflow-hidden shadow-2xl flex flex-col my-auto ${
                 isTheaterMode
                   ? 'max-w-[98vw] max-h-[100dvh] sm:max-h-[98dvh]'
                   : 'max-w-6xl max-h-[100dvh] sm:max-h-[94dvh]'
@@ -1011,12 +1098,12 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
         <div
           className={`${
             isPseudoFullscreen ? 'hidden' : 'flex'
-          } items-center justify-between px-3 sm:px-6 py-2.5 sm:py-3 bg-neutral-950/95 border-b border-neutral-900 shrink-0 z-20 gap-2`}
+          } items-center justify-between px-3 sm:px-6 py-3 glass-window border-b border-white/20 shrink-0 z-20 gap-2`}
         >
           <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <div className="min-w-0">
               <h2 className="text-xs sm:text-base font-black text-white truncate">
-                {seriesTitle} <span className="text-rose-500 mx-1">·</span> {episode.title}
+                {seriesTitle} <span className="text-sky-200 mx-1">·</span> {episode.title}
               </h2>
             </div>
           </div>
@@ -1054,18 +1141,29 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             <button
               type="button"
               onClick={toggleFullscreen}
-              className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-bold border bg-rose-600/20 hover:bg-rose-600/35 text-rose-300 border-rose-500/40 transition-colors cursor-pointer"
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-bold border bg-rose-600/20 hover:bg-rose-600/35 text-rose-300 border-rose-500/40 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               title="تكبير الشاشة لملء الهاتف"
             >
               {isFullscreen ? <Minimize className="w-3.5 h-3.5" /> : <Maximize className="w-3.5 h-3.5" />}
               <span>{isFullscreen ? 'تصغير' : 'تكبير الشاشة'}</span>
             </button>
 
+            {/* Cast to TV Button */}
+            <button
+              type="button"
+              onClick={() => void handleCastToTv()}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-bold border bg-sky-600/25 hover:bg-sky-600/40 text-sky-100 border-sky-400/45 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              title="بث إلى التلفاز"
+            >
+              <Cast className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">بث إلى التلفاز</span>
+            </button>
+
             {/* Quick Cinema / Theater Mode toggle (Desktop) */}
             <button
               type="button"
               onClick={() => setIsTheaterMode(!isTheaterMode)}
-              className={`hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all cursor-pointer ${
+              className={`hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 isTheaterMode
                   ? 'bg-rose-600/20 text-rose-300 border-rose-500/40'
                   : 'bg-neutral-900 text-neutral-400 hover:text-white border-neutral-800'
@@ -1107,6 +1205,52 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
             isPseudoFullscreen ? 'overflow-hidden h-full' : 'overflow-y-auto overscroll-contain'
           }`}
         >
+          {/* Cast-to-TV Notice / Guidance Bar */}
+          {!isPseudoFullscreen && castNotice && (
+            <div className="px-3 sm:px-6 py-2.5 bg-sky-950/75 border-b border-sky-400/35 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+              <div className="flex items-center gap-2 text-sky-100 min-w-0">
+                <Cast className="w-4 h-4 text-sky-300 shrink-0" />
+                <span className="leading-relaxed">{castNotice.message}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {castNotice.copyUrl && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(castNotice.copyUrl);
+                        setCastNotice((prev) => (prev ? { ...prev, copied: true } : prev));
+                      } catch {
+                        // Clipboard unavailable
+                      }
+                    }}
+                    className="px-3 py-1 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    {castNotice.copied ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-300" />
+                        <span>تم النسخ!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>نسخ الرابط للتلفاز</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setCastNotice(null)}
+                  className="p-1 rounded-lg text-white/60 hover:text-white cursor-pointer shrink-0"
+                  aria-label="إغلاق إشعار البث"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Watch Party Launcher Bar (when no room is active) */}
           {!isPseudoFullscreen && !wpRoom && (wpLauncherOpen || wpError) && (
             <div className="px-3 sm:px-6 py-2.5 bg-violet-950/50 border-b border-violet-500/30 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
@@ -1162,8 +1306,8 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
           {/* Server Switcher Bar: NexStream Primary Default + Saved Google Drive Backup Servers */}
           {!isPseudoFullscreen && (hasNexstreamOption || availableServers.length > 1) && (
-            <div className="px-3 sm:px-6 py-2 bg-neutral-900/80 border-b border-neutral-800 flex items-center gap-2 overflow-x-auto text-xs shrink-0">
-              <span className="text-neutral-400 font-bold shrink-0">سيرفرات التشغيل:</span>
+            <div className="px-3 sm:px-6 py-2 glass-azure-panel border-b border-white/20 flex items-center gap-2 overflow-x-auto text-xs shrink-0 no-scrollbar">
+              <span className="text-white font-bold shrink-0 whitespace-nowrap">سيرفرات التشغيل:</span>
 
               {hasNexstreamOption && (
                 <button
@@ -1180,17 +1324,17 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                       setPlayerEngine('nexstream');
                     }
                   }}
-                  className={`px-3 py-1 rounded-lg font-bold transition-all cursor-pointer shrink-0 flex items-center gap-1.5 ${
+                  className={`px-3.5 py-1.5 rounded-full font-bold transition-all cursor-pointer shrink-0 whitespace-nowrap flex items-center gap-1.5 border ${
                     playerEngine === 'nexstream'
-                      ? 'bg-indigo-600 text-white shadow'
-                      : 'bg-neutral-800 text-indigo-300 hover:bg-neutral-700 border border-indigo-500/40'
+                      ? 'bg-white text-[#1b3268] border-white shadow-sm font-black'
+                      : 'glass-pill glass-pill-hover text-white'
                   }`}
                   title="السيرفر الأساسي والافتراضي (NexStream)"
                 >
                   <Globe className="w-3.5 h-3.5" />
                   <span>NexStream (أساسي)</span>
                   {nexstreamConfigured === false && (
-                    <span className="text-[10px] text-amber-300">(تحتاج مفتاح)</span>
+                    <span className="text-[10px] text-amber-200">(تحتاج مفتاح)</span>
                   )}
                 </button>
               )}
@@ -1207,16 +1351,16 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                       const srvYoutube = getYouTubeEmbedUrl(srv.url);
                       setPlayerEngine(srvYoutube ? 'embed' : 'native');
                     }}
-                    className={`px-3 py-1 rounded-lg font-bold transition-all cursor-pointer shrink-0 flex items-center gap-1.5 ${
+                    className={`px-3.5 py-1.5 rounded-full font-bold transition-all cursor-pointer shrink-0 whitespace-nowrap flex items-center gap-1.5 border ${
                       isActiveDrive
-                        ? 'bg-rose-600 text-white shadow'
-                        : 'bg-neutral-800 text-neutral-300 hover:bg-neutral-700 border border-neutral-700'
+                        ? 'bg-white text-[#1b3268] border-white shadow-sm font-black'
+                        : 'glass-pill glass-pill-hover text-white'
                     }`}
                     title="سيرفر احتياطي (Google Drive)"
                   >
                     <span>{srv.label}</span>
                     {hasNexstreamOption && (
-                      <span className="text-[10px] opacity-80">(احتياطي)</span>
+                      <span className="text-[10px] opacity-85">(احتياطي)</span>
                     )}
                   </button>
                 );
@@ -1747,49 +1891,52 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           <div
             className={`${
               isPseudoFullscreen ? 'hidden' : 'block'
-            } p-4 sm:p-6 bg-neutral-950 border-t border-neutral-900 space-y-6 shrink-0`}
+            } p-4 sm:p-6 glass-azure-panel border-t border-white/20 space-y-6 shrink-0`}
           >
           {/* Episode Title & Description */}
           <div className="flex flex-col lg:flex-row items-start justify-between gap-4">
-            <div className="space-y-2 flex-1">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-mono font-bold px-2 py-0.5 rounded-full bg-rose-600/20 text-rose-400 border border-rose-500/30">
+            <div className="space-y-2 flex-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-white text-[#1b3268] whitespace-nowrap shrink-0">
                   الحلقة {episode.episodeNumber}
                 </span>
-                <span className="text-xs font-mono text-neutral-400">
+                <span className="text-xs font-mono text-sky-100 whitespace-nowrap shrink-0">
                   {episode.duration}
                 </span>
-                <span className="text-xs text-neutral-500">·</span>
-                <span className="text-xs text-rose-400 font-semibold">
+                <span className="text-xs text-white/70 whitespace-nowrap shrink-0">·</span>
+                <span className="text-xs text-sky-200 font-bold whitespace-nowrap shrink-0">
                   {episode.dubStudio}
                 </span>
               </div>
 
-              <h3 className="text-lg sm:text-xl font-black text-white">{episode.title}</h3>
-              <p className="text-xs sm:text-sm text-neutral-300 leading-relaxed max-w-4xl">
+              <h3 className="text-lg sm:text-xl font-black text-white truncate">{episode.title}</h3>
+              <p className="text-xs sm:text-sm text-sky-50/90 leading-relaxed max-w-4xl">
                 {episode.description}
               </p>
 
               {/* Voice Actors */}
-              <div className="flex flex-wrap items-center gap-1.5 pt-2">
-                <span className="text-xs font-bold text-neutral-400 ml-1">الأداء الصوتي:</span>
-                {episode.voiceActors.map((actor, idx) => (
-                  <span
-                    key={idx}
-                    className="text-[11px] font-medium bg-neutral-900 text-neutral-300 border border-neutral-800 px-2 py-0.5 rounded-lg"
-                  >
-                    {actor}
-                  </span>
-                ))}
-              </div>
+              {episode.voiceActors && episode.voiceActors.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                  <span className="text-xs font-bold text-sky-100/90 ml-1 whitespace-nowrap shrink-0">الأداء الصوتي:</span>
+                  {episode.voiceActors.map((actor, idx) => (
+                    <span
+                      key={idx}
+                      className="text-[11px] font-medium glass-pill text-white border border-white/25 px-2.5 py-0.5 rounded-full whitespace-nowrap shrink-0"
+                    >
+                      {actor}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Quick Next/Prev Navigation Buttons */}
-            <div className="flex items-center gap-2 shrink-0 self-end lg:self-center">
+            <div className="flex flex-wrap items-center gap-2 shrink-0 self-end lg:self-center">
               {prevEpisode && (
                 <button
+                  type="button"
                   onClick={() => onSelectEpisode(prevEpisode)}
-                  className="px-3 py-2 rounded-xl bg-neutral-900 hover:bg-neutral-850 text-neutral-300 hover:text-white border border-neutral-800 text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
+                  className="px-4 py-2 rounded-full glass-pill glass-pill-hover text-white text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <ChevronRight className="w-4 h-4" />
                   <span>الحلقة السابقة</span>
@@ -1798,8 +1945,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
 
               {nextEpisode && isEpisodeUnlocked(nextEpisode) && (
                 <button
+                  type="button"
                   onClick={() => onSelectEpisode(nextEpisode)}
-                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 shadow-lg shadow-rose-950 transition-all cursor-pointer hover:scale-105"
+                  className="px-5 py-2 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] text-xs font-black flex items-center gap-1.5 shadow-md transition-all cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <span>الحلقة التالية</span>
                   <ChevronLeft className="w-4 h-4" />
@@ -1809,9 +1957,9 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
           </div>
 
           {/* Episode Carousel / Grid for Seamless Switching */}
-          <div className="pt-4 border-t border-neutral-900">
-            <h4 className="text-xs font-bold text-neutral-400 uppercase tracking-wider mb-3 flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-rose-500" />
+          <div className="pt-4 border-t border-white/20">
+            <h4 className="text-xs font-bold text-sky-100 uppercase tracking-wider mb-3 flex items-center gap-1.5 whitespace-nowrap">
+              <Layers className="w-3.5 h-3.5 text-white shrink-0" />
               <span>حلقات المسلسل ({allEpisodes.length})</span>
             </h4>
 
@@ -1828,40 +1976,42 @@ export const VideoPlayerModal: React.FC<VideoPlayerModalProps> = ({
                         onSelectEpisode(ep);
                       }
                     }}
-                    className={`group relative rounded-xl overflow-hidden border p-1.5 transition-all cursor-pointer flex flex-col ${
+                    className={`group relative rounded-2xl overflow-hidden border p-2 transition-all cursor-pointer flex flex-col justify-between ${
                       isActive
-                        ? 'bg-rose-950/30 border-rose-500 shadow-md shadow-rose-950/40 ring-1 ring-rose-500'
+                        ? 'bg-white/25 border-white ring-2 ring-white/60 shadow-lg'
                         : isComingSoon
-                        ? 'bg-neutral-900/40 border-neutral-800/60 opacity-60'
-                        : 'bg-neutral-900/80 hover:bg-neutral-850 border-neutral-800 hover:border-neutral-700'
+                        ? 'glass-card-surface opacity-50 cursor-not-allowed'
+                        : 'glass-card-surface hover:border-white/65 hover:-translate-y-0.5'
                     }`}
                   >
-                    <div className="relative aspect-video rounded-lg overflow-hidden bg-black mb-1.5">
-                      <img
-                        src={ep.thumbnail}
-                        alt={ep.title}
-                        className={`w-full h-full object-cover transition-transform duration-300 ${
-                          isActive ? 'scale-105' : 'group-hover:scale-105'
-                        }`}
-                        referrerPolicy="no-referrer"
-                      />
-                      <div className="absolute bottom-1 left-1 px-1 text-[9px] font-mono bg-black/80 text-white rounded">
-                        {ep.duration}
-                      </div>
-
-                      {isActive && (
-                        <div className="absolute inset-0 bg-rose-600/30 flex items-center justify-center">
-                          <Play className="w-5 h-5 fill-white text-white animate-pulse" />
+                    <div>
+                      <div className="relative aspect-video rounded-xl overflow-hidden bg-black/40 mb-2">
+                        <img
+                          src={ep.thumbnail}
+                          alt={ep.title}
+                          className={`w-full h-full object-cover transition-transform duration-300 ${
+                            isActive ? 'scale-105' : 'group-hover:scale-105'
+                          }`}
+                          referrerPolicy="no-referrer"
+                        />
+                        <div className="absolute bottom-1.5 left-1.5 px-1.5 py-0.5 text-[9px] font-mono glass-pill text-white rounded whitespace-nowrap tabular-nums">
+                          {ep.duration}
                         </div>
-                      )}
-                    </div>
 
-                    <div className="min-w-0">
-                      <div className="text-[10px] font-mono font-bold text-rose-400 mb-0.5">
-                        الحلقة {ep.episodeNumber}
+                        {isActive && (
+                          <div className="absolute inset-0 bg-[#163676]/45 flex items-center justify-center">
+                            <Play className="w-5 h-5 fill-white text-white animate-pulse" />
+                          </div>
+                        )}
                       </div>
-                      <div className="text-[11px] font-bold text-neutral-200 line-clamp-2 leading-snug group-hover:text-white">
-                        {ep.title}
+
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-[10px] font-mono font-bold text-sky-100 whitespace-nowrap truncate">
+                          الحلقة {ep.episodeNumber}
+                        </div>
+                        <div className="text-xs font-black text-white line-clamp-2 leading-snug">
+                          {ep.title}
+                        </div>
                       </div>
                     </div>
                   </div>

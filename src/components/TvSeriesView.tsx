@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import {
-  Clapperboard,
   Play,
   Clock,
   Layers,
@@ -12,21 +11,25 @@ import {
   Plus,
   MonitorPlay,
   Globe,
-  AlertCircle,
-  RefreshCw,
+  Loader2,
+  X,
 } from 'lucide-react';
 import { DubSeries, DubEpisode } from '../data/mockData';
 import { getCustomEpisodeSource, SOURCES_UPDATED_EVENT } from '../utils/videoSource';
 import {
   CUSTOM_WORKS_UPDATED_EVENT,
-  getCustomWorksSyncStatus,
   syncCustomWorksFromCloud,
 } from '../utils/customWorks';
 import {
   CATALOG_OVERRIDES_UPDATED_EVENT,
   getEffectiveWorksByCategory,
-  syncCatalogOverridesFromCloud,
 } from '../utils/catalogOverrides';
+import {
+  buildLocalAndCachedUnifiedCatalog,
+  mergeAndDeduplicateEntries,
+  searchTmdbUnifiedWithCache,
+  UnifiedSearchEntry,
+} from '../utils/unifiedSearch';
 import { NexstreamTvSection } from './NexstreamTvSection';
 import { TmdbTrendingTvSection } from './TmdbTrendingTvSection';
 import {
@@ -56,8 +59,9 @@ export const TvSeriesView: React.FC<TvSeriesViewProps> = ({
   const [inlineSeason, setInlineSeason] = useState<number>(1);
   const [inlineEpisode, setInlineEpisode] = useState<number>(1);
   const [showNexstreamInline, setShowNexstreamInline] = useState<boolean>(true);
+  const [tmdbTvSearchMatches, setTmdbTvSearchMatches] = useState<UnifiedSearchEntry[]>([]);
+  const [tmdbTvSearching, setTmdbTvSearching] = useState<boolean>(false);
   const [, setVersionTick] = useState<number>(0);
-  const [isRetrying, setIsRetrying] = useState<boolean>(false);
 
   useEffect(() => {
     const onUpdate = () => setVersionTick((v) => v + 1);
@@ -65,12 +69,8 @@ export const TvSeriesView: React.FC<TvSeriesViewProps> = ({
     window.addEventListener(CUSTOM_WORKS_UPDATED_EVENT, onUpdate);
     window.addEventListener(CATALOG_OVERRIDES_UPDATED_EVENT, onUpdate);
 
-    // Ensure TV view always reconciles with the unified cloud/cache source when opened directly.
-    const currentStatus = getCustomWorksSyncStatus();
-    if (currentStatus.state === 'idle') {
-      void syncCustomWorksFromCloud();
-      void syncCatalogOverridesFromCloud();
-    }
+    // Hydrate from server disk mirror (/api/custom-works) & localStorage only — NEVER touch Firestore automatically.
+    void syncCustomWorksFromCloud({ includeFirestore: false });
 
     return () => {
       window.removeEventListener(SOURCES_UPDATED_EVENT, onUpdate);
@@ -79,163 +79,94 @@ export const TvSeriesView: React.FC<TvSeriesViewProps> = ({
     };
   }, []);
 
-  const handleRetrySync = async () => {
-    if (isRetrying) return;
-    setIsRetrying(true);
-    try {
-      await Promise.all([
-        syncCustomWorksFromCloud({ forceRefresh: true }),
-        syncCatalogOverridesFromCloud({ forceRefresh: true }),
-      ]);
-    } finally {
-      setIsRetrying(false);
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setTmdbTvSearchMatches([]);
+      setTmdbTvSearching(false);
+      return;
     }
-  };
+
+    const controller = new AbortController();
+    setTmdbTvSearching(true);
+    const cachedTvOnly = buildLocalAndCachedUnifiedCatalog({ includeComics: false }).filter(
+      (e) => e.sourceType === 'tmdb' && e.section === 'tv'
+    );
+
+    const timer = window.setTimeout(() => {
+      void searchTmdbUnifiedWithCache(q, 'tv', controller.signal)
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          const qLower = q.toLowerCase();
+          const matchedCached = cachedTvOnly.filter(
+            (item) =>
+              item.title.toLowerCase().includes(qLower) ||
+              item.originalTitle.toLowerCase().includes(qLower) ||
+              item.genres.some((g) => g.toLowerCase().includes(qLower))
+          );
+          const allTmdb = mergeAndDeduplicateEntries(res.items, matchedCached);
+          const existingLocal = buildLocalAndCachedUnifiedCatalog({ includeComics: false }).filter(
+            (e) => e.sourceType === 'manual' && e.section === 'tv'
+          );
+          const dedupedAgainstLocal = mergeAndDeduplicateEntries(existingLocal, allTmdb).filter(
+            (e) => e.sourceType === 'tmdb'
+          );
+          setTmdbTvSearchMatches(dedupedAgainstLocal);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!controller.signal.aborted) setTmdbTvSearching(false);
+        });
+    }, 320);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchQuery]);
 
   const allTvWorks = getEffectiveWorksByCategory('tv');
-  const syncStatus = getCustomWorksSyncStatus();
-  const hasSyncWarning =
-    syncStatus.state === 'quota_exceeded' ||
-    syncStatus.state === 'permission_denied' ||
-    syncStatus.state === 'timeout' ||
-    syncStatus.state === 'offline' ||
-    syncStatus.state === 'stale_cache' ||
-    syncStatus.state === 'error';
-
-  const diagnosticTitle = (() => {
-    switch (syncStatus.state) {
-      case 'loading':
-        return 'جاري تحميل المسلسلات التلفزيونية...';
-      case 'quota_exceeded':
-        return 'تم بلوغ حد القراءة اليومي لقاعدة البيانات مؤقتاً';
-      case 'permission_denied':
-        return 'تعذّر قراءة المسلسلات بسبب صلاحيات الوصول';
-      case 'timeout':
-        return 'تأخرت استجابة قاعدة البيانات';
-      case 'offline':
-        return 'تعذّر الاتصال بقاعدة البيانات حالياً';
-      case 'stale_cache':
-        return 'يتم عرض آخر نسخة محفوظة محلياً';
-      case 'empty_cloud':
-        return syncStatus.totalCount > 0
-          ? 'لا توجد مسلسلات تحت تصنيف المسلسلات (tv)'
-          : 'لم تُنشر مسلسلات في قاعدة البيانات بعد';
-      case 'error':
-        return 'تعذّر تحديث قائمة المسلسلات';
-      default:
-        return 'قسم المسلسلات التلفزيونية جاهز لإضافة الأعمال';
-    }
-  })();
-
-  const diagnosticDetail = (() => {
-    if (syncStatus.messageAr) return syncStatus.messageAr;
-    return 'لم تُضف مسلسلات تلفزيونية بعد. إذا كانت تظهر في المعاينة ولا تظهر هنا، فتأكد من نشر آخر نسخة ومن حفظ المسلسلات ضمن السحابة وليس محلياً فقط.';
-  })();
-
-  const diagnosticBadgeLabel = (() => {
-    switch (syncStatus.state) {
-      case 'quota_exceeded':
-        return 'حد القراءة اليومي';
-      case 'permission_denied':
-        return 'صلاحيات القراءة';
-      case 'timeout':
-        return 'مهلة الاتصال';
-      case 'offline':
-        return 'انقطاع اتصال';
-      case 'stale_cache':
-        return 'كاش محلي';
-      case 'empty_cloud':
-        return 'تباين نسخة/تصنيف';
-      case 'loading':
-        return 'جاري المزامنة';
-      case 'error':
-        return 'خطأ مؤقت';
-      default:
-        return '';
-    }
-  })();
 
   if (allTvWorks.length === 0) {
     return (
-      <div className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8 py-6 sm:py-10 space-y-8 overflow-x-hidden" dir="rtl">
-        <div className="rounded-[26px] glass-window p-5 sm:p-6">
-          <div className="flex items-center gap-2 text-xs font-bold text-white mb-1">
-            <MonitorPlay className="w-4 h-4 shrink-0" />
-            <span>قسم المسلسلات التلفزيونية العالمية والمترجمة</span>
-          </div>
-          <h1 className="text-2xl sm:text-4xl font-black text-white mt-1 drop-shadow-sm">
-            المسلسلات التلفزيونية
-          </h1>
-          <p className="text-xs sm:text-sm text-white/90 mt-1.5 max-w-2xl leading-relaxed">
-            قسم مخصص للمسلسلات التلفزيونية والدرامية والملحمية مرتباً حسب المواسم والحلقات.
-          </p>
-        </div>
-
-        <div className="rounded-[28px] glass-azure-panel p-6 sm:p-12 text-center space-y-4">
-          <div className="w-16 h-16 rounded-2xl bg-white/22 border border-white/40 flex items-center justify-center mx-auto text-white">
-            {syncStatus.state === 'loading' || isRetrying ? (
-              <RefreshCw className="w-8 h-8 animate-spin" />
-            ) : hasSyncWarning ? (
-              <AlertCircle className="w-8 h-8" />
-            ) : (
-              <Clapperboard className="w-8 h-8" />
-            )}
+      <div className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8 py-6 sm:py-10 space-y-6 overflow-x-hidden" dir="rtl">
+        <div className="rounded-[26px] glass-window p-5 sm:p-6 flex flex-col md:flex-row md:items-end justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-bold text-white mb-1">
+              <MonitorPlay className="w-4 h-4 shrink-0" />
+              <span>قسم المسلسلات التلفزيونية العالمية والمترجمة</span>
+            </div>
+            <h1 className="text-2xl sm:text-4xl font-black text-white mt-1 drop-shadow-sm">
+              المسلسلات التلفزيونية
+            </h1>
+            <p className="text-xs sm:text-sm text-white/90 mt-1.5 max-w-2xl leading-relaxed">
+              تصفح وشاهد المسلسلات التلفزيونية والدرامية بكامل مواسمها وحلقاتها مباشرة عبر مشغّل NexStream.
+            </p>
           </div>
 
-          {diagnosticBadgeLabel && (
-            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full glass-pill text-[11px] font-bold text-white whitespace-nowrap shrink-0">
-              <span>{diagnosticBadgeLabel}</span>
+          {isOwnerAdmin && (
+            <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+              {onOpenCreateWork && (
+                <button
+                  onClick={onOpenCreateWork}
+                  className="px-4 py-2.5 bg-white hover:bg-blue-50 text-[#1b3268] rounded-full text-xs font-black inline-flex items-center gap-1.5 cursor-pointer shadow-sm transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>إضافة مسلسل تلفزيوني</span>
+                </button>
+              )}
+              <button
+                onClick={onOpenAdmin}
+                className="px-4 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>إدارة ومزامنة المسلسلات</span>
+              </button>
             </div>
           )}
-
-          <h2 className="text-xl sm:text-2xl font-black text-white">
-            {diagnosticTitle}
-          </h2>
-          <p className="text-xs sm:text-sm text-white/90 max-w-xl mx-auto leading-relaxed">
-            {diagnosticDetail}
-          </p>
-
-          {(syncStatus.state === 'empty_cloud' || syncStatus.state === 'idle') && (
-            <p className="text-[11px] sm:text-xs text-sky-100/90 max-w-lg mx-auto leading-relaxed">
-              تلميح سريع: تأكد من إعادة نشر آخر نسخة للموقع، ومن أن الأعمال المضافة محفوظة داخل تصنيف «مسلسلات» وليست في كاش المتصفح المحلي فقط.
-            </p>
-          )}
-
-          <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
-            <button
-              type="button"
-              disabled={isRetrying || syncStatus.state === 'loading'}
-              onClick={() => void handleRetrySync()}
-              className="px-5 py-2.5 bg-white hover:bg-blue-50 disabled:opacity-60 text-[#1b3268] rounded-full text-xs font-black inline-flex items-center gap-2 cursor-pointer shadow-sm transition-colors whitespace-nowrap shrink-0"
-            >
-              <RefreshCw className={`w-4 h-4 ${isRetrying || syncStatus.state === 'loading' ? 'animate-spin' : ''}`} />
-              <span>{isRetrying ? 'جاري إعادة المحاولة...' : 'إعادة المحاولة الآن'}</span>
-            </button>
-
-            {isOwnerAdmin && (
-              <>
-                {onOpenCreateWork && (
-                  <button
-                    onClick={onOpenCreateWork}
-                    className="px-5 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-black inline-flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Plus className="w-4 h-4" />
-                    <span>إضافة مسلسل تلفزيوني جديد</span>
-                  </button>
-                )}
-                <button
-                  onClick={onOpenAdmin}
-                  className="px-5 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0"
-                >
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>فتح لوحة المشرف</span>
-                </button>
-              </>
-            )}
-          </div>
         </div>
 
-        <TmdbTrendingTvSection />
+        <TmdbTrendingTvSection onPlayEpisode={onPlayEpisode} />
       </div>
     );
   }
@@ -331,15 +262,25 @@ export const TvSeriesView: React.FC<TvSeriesViewProps> = ({
         </div>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-          <div className="relative w-full sm:w-60">
+          <div className="relative w-full sm:w-64">
             <Search className="w-4 h-4 text-white/85 absolute top-1/2 right-3.5 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="ابحث في المسلسلات..."
+              placeholder="ابحث في المسلسلات (محلي وTMDB)..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full glass-pill text-white placeholder:text-white/75 text-xs rounded-full py-2.5 pr-10 pl-4 focus:outline-none focus:border-white/70 transition-colors"
+              className="w-full glass-pill text-white placeholder:text-white/75 text-xs rounded-full py-2.5 pr-10 pl-8 focus:outline-none focus:border-white/70 transition-colors"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="text-white/80 hover:text-white absolute top-1/2 left-2.5 -translate-y-1/2 cursor-pointer"
+                aria-label="مسح البحث"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           {isOwnerAdmin && (
@@ -354,22 +295,69 @@ export const TvSeriesView: React.FC<TvSeriesViewProps> = ({
         </div>
       </div>
 
-      {/* Non-intrusive Cache / Sync Status Banner when series are already displayed */}
-      {hasSyncWarning && (
-        <div className="rounded-2xl glass-pill px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-white">
-          <div className="flex items-center gap-2 min-w-0">
-            <AlertCircle className="w-4 h-4 shrink-0 text-sky-100" />
-            <span className="font-bold leading-relaxed">{diagnosticDetail}</span>
+      {/* Unified TMDB TV Live Search Results */}
+      {searchQuery.trim().length >= 2 && (tmdbTvSearching || tmdbTvSearchMatches.length > 0) && (
+        <div className="rounded-[26px] glass-window p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/20 pb-2.5">
+            <h3 className="text-sm sm:text-base font-black text-white flex items-center gap-2">
+              <MonitorPlay className="w-4 h-4 text-sky-200 shrink-0" />
+              <span>نتائج مسلسلات TMDB</span>
+              <span className="text-xs font-mono text-white/85 tabular-nums whitespace-nowrap shrink-0">
+                ({tmdbTvSearchMatches.length})
+              </span>
+            </h3>
+            {tmdbTvSearching && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-sky-100 whitespace-nowrap shrink-0">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>جاري البحث في TMDB...</span>
+              </span>
+            )}
           </div>
-          <button
-            type="button"
-            disabled={isRetrying}
-            onClick={() => void handleRetrySync()}
-            className="px-3.5 py-1.5 rounded-full bg-white hover:bg-sky-50 disabled:opacity-60 text-[#1b3268] font-black text-[11px] flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isRetrying ? 'animate-spin' : ''}`} />
-            <span>{isRetrying ? 'جاري التحديث...' : 'إعادة المحاولة'}</span>
-          </button>
+
+          {tmdbTvSearchMatches.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {tmdbTvSearchMatches.slice(0, 12).map((entry) => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  onClick={() => entry.mediaSeries && onSelectSeries(entry.mediaSeries)}
+                  className="text-right p-2.5 rounded-2xl glass-card-surface hover:border-white/70 flex items-center gap-3 transition-all cursor-pointer group"
+                >
+                  {entry.coverImage ? (
+                    <img
+                      src={entry.coverImage}
+                      alt={entry.title}
+                      className="w-12 h-[68px] object-cover rounded-xl shrink-0 border border-white/30"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <div className="w-12 h-[68px] rounded-xl shrink-0 bg-[#1a3e88]/40 border border-white/30 flex items-center justify-center">
+                      <MonitorPlay className="w-4 h-4 text-white/80" />
+                    </div>
+                  )}
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-1.5 text-[10px] text-white/90 mb-0.5">
+                      <span className="px-2 py-0.5 rounded-full glass-pill font-bold whitespace-nowrap shrink-0">
+                        {entry.sectionLabel}
+                      </span>
+                      <span className="whitespace-nowrap shrink-0 text-sky-100 font-bold">
+                        {entry.sourceBadge}
+                      </span>
+                    </div>
+                    <h4 className="text-xs sm:text-sm font-black text-white truncate">
+                      {entry.title}
+                    </h4>
+                    <p className="text-[11px] text-white/80 truncate">
+                      {entry.genres.slice(0, 3).join(' · ')}
+                    </p>
+                  </div>
+                  <div className="w-8 h-8 rounded-full bg-white text-[#1b3268] flex items-center justify-center shrink-0 shadow-sm">
+                    <Play className="w-3.5 h-3.5 fill-[#1b3268] translate-x-[0.5px]" />
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -766,7 +754,7 @@ export const TvSeriesView: React.FC<TvSeriesViewProps> = ({
         </div>
       </div>
 
-      <TmdbTrendingTvSection />
+      <TmdbTrendingTvSection onPlayEpisode={onPlayEpisode} />
     </div>
   );
 };

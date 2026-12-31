@@ -17,6 +17,7 @@ import {
 import { AnimeView } from './components/AnimeView.tsx';
 import { MoviesView } from './components/MoviesView.tsx';
 import { TvSeriesView } from './components/TvSeriesView.tsx';
+import { TmdbAnimeSection } from './components/TmdbAnimeSection.tsx';
 import { GlobalSearchModal, GlobalSearchPanel } from './components/GlobalSearchPanel.tsx';
 import { StyledHeroShowcase } from './components/StyledHeroShowcase.tsx';
 import { StyleSelectorModal } from './components/StyleSelectorModal.tsx';
@@ -34,21 +35,26 @@ import { AccessGateScreen } from './components/AccessGateScreen.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { BrowseShowcaseSection } from './components/BrowseShowcaseSection.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
+import { IdleScreensaverModal } from './components/IdleScreensaverModal.tsx';
 import { useSiteStyle } from './utils/siteStyle.ts';
-import { useSiteBackground } from './utils/siteBackground.ts';
+import {
+  resolveSiteBackgroundImageUrl,
+  useSiteBackground,
+} from './utils/siteBackground.ts';
+import {
+  syncGlobalWallpaperBrightness,
+  useGlobalWallpaperBrightness,
+} from './utils/wallpaperBrightness.ts';
 import {
   syncEpisodeSourcesFromServer,
-  attachRealtimeCloudListener,
   SOURCES_UPDATED_EVENT,
 } from './utils/videoSource.ts';
 import {
   CustomWorkCategory,
   syncCustomWorksFromCloud,
-  attachCustomWorksRealtimeListener,
   CUSTOM_WORKS_UPDATED_EVENT,
 } from './utils/customWorks.ts';
 import {
-  attachCatalogOverridesRealtimeListener,
   CATALOG_OVERRIDES_UPDATED_EVENT,
   getAllEffectiveMediaWorks,
   getEffectiveWorksByCategory,
@@ -64,6 +70,7 @@ import {
 import {
   isVerifiedAdminUser,
   readLocalAuthSessionMarker,
+  resolveGoogleRedirectResult,
   signOutUser,
   subscribeAuthState,
 } from './firebase.ts';
@@ -96,6 +103,54 @@ import {
 } from 'lucide-react';
 import { useFavorites } from './utils/favorites.ts';
 
+function convertTmdbTrendingToDubSeries(item: any): DubSeries {
+  const isMovie = item.mediaType === 'movie';
+  const safeId = `tmdb-trending-${item.mediaType || 'tv'}-${item.tmdbId}`;
+  const synopsis = item.overview || 'عمل رائج ومتاح عبر TMDB وNexStream.';
+  const genres = Array.isArray(item.genres) && item.genres.length > 0 ? item.genres : [isMovie ? 'أفلام' : 'مسلسل'];
+  const poster = item.posterUrl || item.backdropUrl || '';
+  const backdrop = item.backdropUrl || item.posterUrl || '';
+
+  const episode: DubEpisode = {
+    id: `${safeId}-ep1`,
+    episodeNumber: 1,
+    title: isMovie ? `${item.title} (الفيلم الكامل)` : 'الموسم 1 · الحلقة 1',
+    duration: isMovie ? 'فيلم كامل' : '45:00',
+    thumbnail: backdrop || poster,
+    videoUrl: '',
+    dubStudio: 'TMDB · NexStream HD',
+    voiceActors: [],
+    releaseDate: item.releaseDate || '',
+    description: synopsis,
+  };
+
+  return {
+    id: safeId,
+    tmdbId: item.tmdbId,
+    title: item.title,
+    originalTitle: item.originalTitle || item.title,
+    category: isMovie ? 'movie' : 'tv',
+    synopsis,
+    coverImage: poster,
+    bannerImage: backdrop,
+    director: 'TMDB Trending',
+    episodesCount: 1,
+    rating: Number(item.voteAverage || 0),
+    genres,
+    dubStudio: 'TMDB · NexStream HD',
+    seasons: [
+      {
+        id: `${safeId}-s1`,
+        seasonNumber: 1,
+        title: isMovie ? 'الفيلم الكامل' : 'الموسم 1',
+        episodesCount: 1,
+        episodes: [episode],
+      },
+    ],
+    episodes: [episode],
+  };
+}
+
 export default function App() {
   const [currentTab, setCurrentTab] = useState<NavTabType>('home');
   const [activeHomeFilter, setActiveHomeFilter] = useState<HomeFilterId>('all');
@@ -105,6 +160,7 @@ export default function App() {
   const [isStyleModalOpen, setIsStyleModalOpen] = useState<boolean>(false);
   const [siteStyleId, setSiteStyleId, siteStyleMeta] = useSiteStyle();
   const [siteBgConfig, , , activeBgPreset] = useSiteBackground();
+  useGlobalWallpaperBrightness();
   const [isAdminOpen, setIsAdminOpen] = useState<boolean>(false);
   const [isOwnerAdmin, setIsOwnerAdmin] = useState<boolean>(false);
   const [hasLocalSession, setHasLocalSession] = useState<boolean>(() =>
@@ -213,6 +269,15 @@ export default function App() {
       }
     });
 
+    void resolveGoogleRedirectResult().then((res) => {
+      if (!active || !res.user) return;
+      setAuthReadyUser(true);
+      setHasLocalSession(true);
+      setIsOwnerAdmin(isVerifiedAdminUser(res.user));
+    });
+
+    void syncGlobalWallpaperBrightness();
+
     void fetchAccessGateConfig()
       .then((cfg) => {
         if (!active) return;
@@ -263,22 +328,83 @@ export default function App() {
     }
   }, [canAccessSite]);
 
-  // Sync saved episode links + custom works + catalog overrides ONLY after site access is unlocked
+  // 30-Second Idle Screensaver Timer (pauses during playback, watch party, or admin panel)
+  const [isIdleActive, setIsIdleActive] = useState<boolean>(false);
+  const idleTimerRef = React.useRef<number | null>(null);
+  const screensaverOpenedAtRef = React.useRef<number>(0);
+
+  const scheduleIdleTimer = React.useCallback(() => {
+    if (idleTimerRef.current) {
+      window.clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = null;
+    }
+
+    const isEligible =
+      canAccessSite &&
+      currentTab === 'home' &&
+      !activeVideoSession &&
+      !activeWatchPartyCode &&
+      !isAdminOpen &&
+      !isWatchPartyJoinOpen &&
+      !isSearchModalOpen &&
+      !selectedDubForDetail &&
+      !selectedComicForDetail &&
+      !activeReadingSession;
+
+    if (isEligible && !isIdleActive) {
+      idleTimerRef.current = window.setTimeout(() => {
+        screensaverOpenedAtRef.current = Date.now();
+        setIsIdleActive(true);
+      }, 30000);
+    } else if (!isEligible && isIdleActive) {
+      setIsIdleActive(false);
+    }
+  }, [
+    canAccessSite,
+    currentTab,
+    activeVideoSession,
+    activeWatchPartyCode,
+    isAdminOpen,
+    isWatchPartyJoinOpen,
+    isSearchModalOpen,
+    selectedDubForDetail,
+    selectedComicForDetail,
+    activeReadingSession,
+    isIdleActive,
+  ]);
+
+  React.useEffect(() => {
+    if (!canAccessSite) return;
+
+    const handleUserActivity = () => {
+      if (isIdleActive) {
+        if (Date.now() - screensaverOpenedAtRef.current < 500) return;
+        setIsIdleActive(false);
+        scheduleIdleTimer();
+        return;
+      }
+      scheduleIdleTimer();
+    };
+
+    const events = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'click'];
+    events.forEach((ev) => window.addEventListener(ev, handleUserActivity, { passive: true }));
+    scheduleIdleTimer();
+
+    return () => {
+      if (idleTimerRef.current) {
+        window.clearTimeout(idleTimerRef.current);
+      }
+      events.forEach((ev) => window.removeEventListener(ev, handleUserActivity));
+    };
+  }, [canAccessSite, isIdleActive, scheduleIdleTimer]);
+
+  // Hydrate episode links + custom works + catalog overrides from localStorage & server mirror ONLY (0 automatic Firestore reads)
   React.useEffect(() => {
     if (!canAccessSite) return;
 
     void syncEpisodeSourcesFromServer();
     void syncCustomWorksFromCloud();
     void syncCatalogOverridesFromCloud();
-
-    let unsubscribeRealtime: (() => void) | null = null;
-    let unsubscribeWorksRealtime: (() => void) | null = null;
-    let unsubscribeCatalogRealtime: (() => void) | null = null;
-    if (authReadyUser) {
-      unsubscribeRealtime = attachRealtimeCloudListener();
-      unsubscribeWorksRealtime = attachCustomWorksRealtimeListener();
-      unsubscribeCatalogRealtime = attachCatalogOverridesRealtimeListener();
-    }
 
     const handleSourcesUpdate = () => setSourcesTick((t) => t + 1);
     window.addEventListener(SOURCES_UPDATED_EVENT, handleSourcesUpdate);
@@ -294,21 +420,12 @@ export default function App() {
     };
     window.addEventListener('keydown', handleKey);
     return () => {
-      if (unsubscribeRealtime) {
-        unsubscribeRealtime();
-      }
-      if (unsubscribeWorksRealtime) {
-        unsubscribeWorksRealtime();
-      }
-      if (unsubscribeCatalogRealtime) {
-        unsubscribeCatalogRealtime();
-      }
       window.removeEventListener(SOURCES_UPDATED_EVENT, handleSourcesUpdate);
       window.removeEventListener(CUSTOM_WORKS_UPDATED_EVENT, handleSourcesUpdate);
       window.removeEventListener(CATALOG_OVERRIDES_UPDATED_EVENT, handleSourcesUpdate);
       window.removeEventListener('keydown', handleKey);
     };
-  }, [canAccessSite, authReadyUser, isOwnerAdmin]);
+  }, [canAccessSite, isOwnerAdmin]);
 
   // Keep "متابعة المشاهدة" synced with localStorage updates
   React.useEffect(() => {
@@ -325,7 +442,54 @@ export default function App() {
   const allAnimeWorks = getEffectiveWorksByCategory('anime');
   const allMovieWorks = getEffectiveWorksByCategory('movie');
   const allTvWorks = getEffectiveWorksByCategory('tv');
-  const allEffectiveMedia = getAllEffectiveMediaWorks();
+  const baseEffectiveMedia = getAllEffectiveMediaWorks();
+
+  const TRENDING_STORAGE_KEY = 'aniverse_tmdb_trending_cache_v1';
+  const [trendingWorks, setTrendingWorks] = React.useState<DubSeries[]>(() => {
+    if (typeof window === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem(TRENDING_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      const items = Array.isArray(parsed?.items) ? parsed.items : [];
+      return items.map((item: any) => convertTmdbTrendingToDubSeries(item));
+    } catch {
+      return [];
+    }
+  });
+
+  React.useEffect(() => {
+    let active = true;
+    fetch('/api/tmdb/trending')
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const data = await res.json().catch(() => null);
+        return data;
+      })
+      .then((data) => {
+        if (!active || !data || !Array.isArray(data.items) || data.items.length === 0) return;
+        try {
+          localStorage.setItem(
+            TRENDING_STORAGE_KEY,
+            JSON.stringify({ savedAt: Date.now(), items: data.items })
+          );
+        } catch {}
+        const converted = data.items.map((item: any) => convertTmdbTrendingToDubSeries(item));
+        setTrendingWorks(converted);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const allEffectiveMedia = React.useMemo(() => {
+    if (trendingWorks.length === 0) return baseEffectiveMedia;
+    const seenIds = new Set(baseEffectiveMedia.map((w) => w.id));
+    const seenTmdbIds = new Set(baseEffectiveMedia.map((w) => w.tmdbId).filter(Boolean));
+    const extra = trendingWorks.filter((w) => !seenIds.has(w.id) && (!w.tmdbId || !seenTmdbIds.has(w.tmdbId)));
+    return [...baseEffectiveMedia, ...extra];
+  }, [baseEffectiveMedia, trendingWorks]);
 
   const filteredHomeMedia = React.useMemo(() => {
     if (activeHomeFilter === 'all') return allEffectiveMedia;
@@ -362,27 +526,13 @@ export default function App() {
     null;
 
   const trendingWideWorks = React.useMemo(() => {
-    const priorityIds = [
-      'over-the-garden-wall',
-      'avatar-the-last-airbender',
-      'spider-man-across-the-spider-verse',
-      'adventure-time-dub',
-      'harry-potter-and-the-philosophers-stone',
-      'naruto',
-      'amphibia-dub',
-      'the-fragrant-flower-blooms-with-dignity',
-    ];
+    if (trendingWorks.length > 0) {
+      return trendingWorks.slice(0, 8);
+    }
     return [...allEffectiveMedia]
-      .sort((a, b) => {
-        const ia = priorityIds.indexOf(a.id);
-        const ib = priorityIds.indexOf(b.id);
-        if (ia === -1 && ib === -1) return (b.rating || 0) - (a.rating || 0);
-        if (ia === -1) return 1;
-        if (ib === -1) return -1;
-        return ia - ib;
-      })
-      .slice(0, 6);
-  }, [allEffectiveMedia]);
+      .sort((a, b) => (b.rating || 0) - (a.rating || 0))
+      .slice(0, 8);
+  }, [trendingWorks, allEffectiveMedia]);
 
   const handleResumeWatchHistory = (item: WatchHistoryItem) => {
     const matchedSeries = allEffectiveMedia.find((s) => s.id === item.seriesId);
@@ -403,7 +553,8 @@ export default function App() {
   };
 
   const liveSelectedDub = selectedDubForDetail
-    ? allEffectiveMedia.find((s) => s.id === selectedDubForDetail.id) || null
+    ? allEffectiveMedia.find((s) => s.id === selectedDubForDetail.id) ||
+      selectedDubForDetail
     : null;
   const liveActiveVideoSeries = activeVideoSession
     ? allEffectiveMedia.find((s) => s.id === activeVideoSession.series.id) ||
@@ -549,6 +700,7 @@ export default function App() {
   const hasCustomImageBg =
     (siteBgConfig.mode === 'upload' || siteBgConfig.mode === 'url') &&
     Boolean(siteBgConfig.customUrl);
+  const activeBgImageUrl = resolveSiteBackgroundImageUrl(siteBgConfig);
 
   return (
     <div
@@ -565,26 +717,35 @@ export default function App() {
       }`}
       dir="rtl"
     >
-      {/* Fixed Global Site Background Layer driven by --aniverse-bg-image */}
+      {/* Fixed Global Site Background Layer: crisp original image + separate brightness dimmer */}
       {(isSkyGlass || hasCustomImageBg) && (
         <div
           className="fixed inset-0 z-0 pointer-events-none overflow-hidden"
           aria-hidden="true"
         >
-          <div
-            className={`aniverse-global-bg-layer absolute inset-0 scale-105 transition-all duration-500 ${
-              hasCustomImageBg
-                ? 'blur-[2px] opacity-100'
-                : `${activeBgPreset.blurClass} ${activeBgPreset.opacityClass}`
-            }`}
-          />
-          <div
-            className={`absolute inset-0 transition-colors duration-500 ${
-              hasCustomImageBg
-                ? 'bg-gradient-to-b from-[#133270]/42 via-[#1d4c9c]/32 to-[#102960]/52'
-                : activeBgPreset.overlayClass
-            }`}
-          />
+          {activeBgImageUrl ? (
+            <img
+              src={activeBgImageUrl}
+              alt=""
+              referrerPolicy="no-referrer"
+              style={{
+                imageRendering: 'auto',
+                filter: 'var(--aniverse-bg-filter)',
+              }}
+              className="aniverse-global-bg-layer w-full h-full object-cover opacity-100"
+            />
+          ) : (
+            <>
+              <div
+                className="aniverse-global-bg-layer absolute inset-0 opacity-100"
+                style={{ background: activeBgPreset.gradient }}
+              />
+              {activeBgPreset.overlayClass && (
+                <div className={`absolute inset-0 ${activeBgPreset.overlayClass}`} />
+              )}
+            </>
+          )}
+          <div className="aniverse-global-bg-dimmer absolute inset-0 transition-[background-color] duration-200" />
         </div>
       )}
 
@@ -1321,6 +1482,11 @@ export default function App() {
                 </div>
               </div>
             )}
+
+            <TmdbAnimeSection
+              mode="dubbed"
+              onPlayEpisode={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
+            />
           </div>
         )}
       </main>
@@ -1647,6 +1813,12 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <IdleScreensaverModal
+        works={allEffectiveMedia}
+        isActive={isIdleActive}
+        onDismiss={() => setIsIdleActive(false)}
+      />
 
       <OfflineIndicator />
     </div>

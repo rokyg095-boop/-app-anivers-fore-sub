@@ -12,6 +12,8 @@ import {
   ShieldCheck,
   Flame,
   Plus,
+  Loader2,
+  X,
 } from 'lucide-react';
 import { ANIME_WORKS, DubSeries, DubEpisode } from '../data/mockData';
 import { getCustomEpisodeSource, SOURCES_UPDATED_EVENT } from '../utils/videoSource';
@@ -20,6 +22,13 @@ import {
   CATALOG_OVERRIDES_UPDATED_EVENT,
   getEffectiveWorksByCategory,
 } from '../utils/catalogOverrides';
+import {
+  buildLocalAndCachedUnifiedCatalog,
+  mergeAndDeduplicateEntries,
+  searchTmdbUnifiedWithCache,
+  UnifiedSearchEntry,
+} from '../utils/unifiedSearch';
+import { TmdbAnimeSection } from './TmdbAnimeSection';
 import {
   isEpisodeAvailableForWatch,
   isEpisodePlayableViaNexstream,
@@ -44,6 +53,8 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
   const [selectedAnimeId, setSelectedAnimeId] = useState<string>(ANIME_WORKS[0]?.id || '');
   const [selectedSeasonIdx, setSelectedSeasonIdx] = useState<number>(0);
+  const [tmdbSearchMatches, setTmdbSearchMatches] = useState<UnifiedSearchEntry[]>([]);
+  const [tmdbSearching, setTmdbSearching] = useState<boolean>(false);
   const [, setVersionTick] = useState<number>(0);
 
   useEffect(() => {
@@ -58,27 +69,78 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      setTmdbSearchMatches([]);
+      setTmdbSearching(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setTmdbSearching(true);
+    const cachedAnimeOnly = buildLocalAndCachedUnifiedCatalog({ includeComics: false }).filter(
+      (e) => e.sourceType === 'tmdb' && (e.section === 'anime' || e.section === 'dubbed')
+    );
+
+    const timer = window.setTimeout(() => {
+      void searchTmdbUnifiedWithCache(q, 'tv', controller.signal)
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          const qLower = q.toLowerCase();
+          const matchedCached = cachedAnimeOnly.filter(
+            (item) =>
+              item.title.toLowerCase().includes(qLower) ||
+              item.originalTitle.toLowerCase().includes(qLower) ||
+              item.genres.some((g) => g.toLowerCase().includes(qLower))
+          );
+          const remoteAnime = res.items.filter(
+            (e) => e.section === 'anime' || e.section === 'dubbed'
+          );
+          const allTmdb = mergeAndDeduplicateEntries(remoteAnime, matchedCached);
+          const existingLocal = buildLocalAndCachedUnifiedCatalog({ includeComics: false }).filter(
+            (e) => e.sourceType === 'manual' && e.section === 'anime'
+          );
+          const dedupedAgainstLocal = mergeAndDeduplicateEntries(existingLocal, allTmdb).filter(
+            (e) => e.sourceType === 'tmdb'
+          );
+          setTmdbSearchMatches(dedupedAgainstLocal);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!controller.signal.aborted) setTmdbSearching(false);
+        });
+    }, 320);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [searchQuery]);
+
   const allAnimeWorks = getEffectiveWorksByCategory('anime');
 
   if (allAnimeWorks.length === 0) {
     return (
-      <div className="max-w-[1380px] mx-auto px-4 sm:px-6 lg:pr-20 lg:pl-8 py-16 text-center space-y-4" dir="rtl">
-        <div className="rounded-[28px] glass-window p-10 space-y-4">
+      <div className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8 py-6 sm:py-10 space-y-8 overflow-x-hidden" dir="rtl">
+        <div className="rounded-[28px] glass-window p-10 text-center space-y-4">
           <Tv className="w-12 h-12 text-white mx-auto opacity-90" />
-          <h2 className="text-2xl font-black text-white">لا توجد مسلسلات أنمي معروضة حالياً</h2>
+          <h2 className="text-2xl font-black text-white">لا توجد مسلسلات أنمي مضافة يدوياً حالياً</h2>
           <p className="text-sm text-white/85">
-            يمكن للمشرف إضافة أنمي جديد أو استعادة الأعمال من لوحة تحكم المشرف.
+            يمكنك تصفح مكتبة الأنمي المجلوبة تلقائياً من TMDB أدناه، أو إضافة أنمي من لوحة المشرف.
           </p>
           {isOwnerAdmin && (
             <button
               onClick={onOpenAdmin}
-              className="px-5 py-2.5 bg-white hover:bg-blue-50 text-[#2e58b8] rounded-full text-xs font-black inline-flex items-center gap-2 cursor-pointer shadow-sm"
+              className="px-5 py-2.5 bg-white hover:bg-blue-50 text-[#2e58b8] rounded-full text-xs font-black inline-flex items-center gap-2 cursor-pointer shadow-sm whitespace-nowrap shrink-0"
             >
               <ShieldCheck className="w-4 h-4" />
               <span>فتح لوحة المشرف</span>
             </button>
           )}
         </div>
+
+        <TmdbAnimeSection mode="anime" onPlayEpisode={onPlayEpisode} />
       </div>
     );
   }
@@ -138,16 +200,39 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
         </div>
 
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-          <div className="relative w-full sm:w-60">
+          <div className="relative w-full sm:w-64">
             <Search className="w-4 h-4 text-white/85 absolute top-1/2 right-3.5 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="ابحث عن أنمي..."
+              placeholder="ابحث عن أنمي (محلي وTMDB)..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              className="w-full glass-pill text-white placeholder:text-white/75 text-xs rounded-full py-2.5 pr-10 pl-4 focus:outline-none focus:border-white/70 transition-colors"
+              className="w-full glass-pill text-white placeholder:text-white/75 text-xs rounded-full py-2.5 pr-10 pl-8 focus:outline-none focus:border-white/70 transition-colors"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                className="text-white/80 hover:text-white absolute top-1/2 left-2.5 -translate-y-1/2 cursor-pointer"
+                aria-label="مسح البحث"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
+
+          <button
+            type="button"
+            onClick={() =>
+              document
+                .getElementById('tmdb-anime-section')
+                ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+            }
+            className="px-4 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Sparkles className="w-4 h-4 shrink-0" />
+            <span>مكتبة الأنمي (TMDB)</span>
+          </button>
 
           {isOwnerAdmin && onOpenCreateWork && (
             <button
@@ -171,6 +256,72 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Unified TMDB Anime Live Search Results */}
+      {searchQuery.trim().length >= 2 && (tmdbSearching || tmdbSearchMatches.length > 0) && (
+        <div className="rounded-[26px] glass-window p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/20 pb-2.5">
+            <h3 className="text-sm sm:text-base font-black text-white flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-sky-200 shrink-0" />
+              <span>نتائج الأنمي من TMDB</span>
+              <span className="text-xs font-mono text-white/85 tabular-nums whitespace-nowrap shrink-0">
+                ({tmdbSearchMatches.length})
+              </span>
+            </h3>
+            {tmdbSearching && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-sky-100 whitespace-nowrap shrink-0">
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                <span>جاري البحث في TMDB...</span>
+              </span>
+            )}
+          </div>
+
+          {tmdbSearchMatches.length > 0 && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {tmdbSearchMatches.slice(0, 12).map((entry) => (
+                <button
+                  key={entry.id}
+                  type="button"
+                  onClick={() => entry.mediaSeries && onSelectSeries(entry.mediaSeries)}
+                  className="text-right p-2.5 rounded-2xl glass-card-surface hover:border-white/70 flex items-center gap-3 transition-all cursor-pointer group"
+                >
+                  {entry.coverImage ? (
+                    <img
+                      src={entry.coverImage}
+                      alt={entry.title}
+                      className="w-12 h-[68px] object-cover rounded-xl shrink-0 border border-white/30"
+                      referrerPolicy="no-referrer"
+                    />
+                  ) : (
+                    <div className="w-12 h-[68px] rounded-xl shrink-0 bg-[#1a3e88]/40 border border-white/30 flex items-center justify-center">
+                      <Tv className="w-4 h-4 text-white/80" />
+                    </div>
+                  )}
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-1.5 text-[10px] text-white/90 mb-0.5">
+                      <span className="px-2 py-0.5 rounded-full glass-pill font-bold whitespace-nowrap shrink-0">
+                        {entry.sectionLabel}
+                      </span>
+                      <span className="whitespace-nowrap shrink-0 text-sky-100 font-bold">
+                        {entry.sourceBadge}
+                      </span>
+                    </div>
+                    <h4 className="text-xs sm:text-sm font-black text-white truncate">
+                      {entry.title}
+                    </h4>
+                    <p className="text-[11px] text-white/80 truncate">
+                      {entry.genres.slice(0, 3).join(' · ')}
+                    </p>
+                  </div>
+                  <div className="w-8 h-8 rounded-full bg-white text-[#1b3268] flex items-center justify-center shrink-0 shadow-sm">
+                    <Play className="w-3.5 h-3.5 fill-[#1b3268] translate-x-[0.5px]" />
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Genre Filters */}
       {animeGenres.length > 0 && (
@@ -524,6 +675,9 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
           })}
         </div>
       </div>
+
+      {/* Expanded Anime Library (TMDB with_genres=16) */}
+      <TmdbAnimeSection mode="anime" onPlayEpisode={onPlayEpisode} />
     </div>
   );
 };

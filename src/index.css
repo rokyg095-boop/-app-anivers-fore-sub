@@ -3,6 +3,8 @@
 
 :root {
   --aniverse-bg-image: none;
+  --aniverse-bg-filter: none;
+  --aniverse-bg-dim-opacity: 0;
   --aniverse-bg-gradient: linear-gradient(
     145deg,
     #1b4692 0%,
@@ -36,12 +38,23 @@
   }
 }
 
-/* Global customizable background image layer controlled via --aniverse-bg-image */
+/* Global customizable background image layer: zero blur, zero opacity loss, high-quality cover */
 .aniverse-global-bg-layer {
   background-image: var(--aniverse-bg-image);
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
+  image-rendering: -webkit-optimize-contrast;
+  image-rendering: high-quality;
+  filter: var(--aniverse-bg-filter);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  opacity: 1;
+}
+
+/* Separate brightness control veil above background so underlying image pixels remain untouched */
+.aniverse-global-bg-dimmer {
+  background-color: rgba(6, 16, 42, var(--aniverse-bg-dim-opacity));
 }
 
 /* Unified Cinematic Sky-Blue Frosted Glass Design Tokens */

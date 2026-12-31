@@ -679,9 +679,9 @@
     },
     "/siteSettings/{settingId}": {
       "schema": {
-        "$ref": "#/entities/SiteAccessGate"
+        "$ref": "#/entities/GlobalAppearance"
       },
-      "description": "Stores hashed invite access gate configuration."
+      "description": "Stores global site settings documents: accessGate (hashed invite gate) and globalAppearance (admin wallpaper brightness)."
     },
     "/admins/{userId}": {
       "schema": {

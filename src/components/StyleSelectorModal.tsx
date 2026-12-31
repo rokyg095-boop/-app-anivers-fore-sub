@@ -19,7 +19,7 @@ import {
   SiteStyleMeta,
 } from '../utils/siteStyle.ts';
 import {
-  compressImageFileToDataUrl,
+  readOriginalImageFileAsDataUrl,
   isValidBackgroundImageUrl,
   SITE_BACKGROUND_PRESETS,
   SiteBackgroundPresetId,
@@ -201,6 +201,7 @@ export const StyleSelectorModal: React.FC<StyleSelectorModalProps> = ({
       mode: 'preset',
       presetId,
       customUrl: '',
+      clarityBoost: bgConfig.clarityBoost,
     });
     if (res.ok) {
       setStatusMessage({ type: 'success', text: 'تم تطبيق خلفية الموقع وحفظها بنجاح.' });
@@ -215,21 +216,22 @@ export const StyleSelectorModal: React.FC<StyleSelectorModalProps> = ({
     setStatusMessage(null);
     setIsCompressing(true);
     try {
-      const compressed = await compressImageFileToDataUrl(file);
-      if (compressed.ok === false) {
-        setStatusMessage({ type: 'error', text: compressed.error });
+      const original = await readOriginalImageFileAsDataUrl(file);
+      if (original.ok === false) {
+        setStatusMessage({ type: 'error', text: original.error });
         return;
       }
       const res = updateBackground({
         mode: 'upload',
         presetId: bgConfig.presetId,
-        customUrl: compressed.dataUrl,
+        customUrl: original.dataUrl,
+        clarityBoost: bgConfig.clarityBoost,
       });
       if (res.ok) {
         setUrlInput('');
         setStatusMessage({
           type: 'success',
-          text: `تم رفع الصورة وضغطها (${compressed.sizeKb} KB) وتطبيقها على كامل الموقع.`,
+          text: `تم رفع الصورة بدقتها الأصلية الكاملة (${original.sizeKb} KB) بدون ضغط أو تصغير وتطبيقها على الموقع.`,
         });
       } else {
         setStatusMessage({ type: 'error', text: res.error || 'تعذّر حفظ الصورة محلياً.' });
@@ -260,11 +262,28 @@ export const StyleSelectorModal: React.FC<StyleSelectorModalProps> = ({
       mode: 'url',
       presetId: bgConfig.presetId,
       customUrl: trimmedUrl,
+      clarityBoost: bgConfig.clarityBoost,
     });
     if (res.ok) {
-      setStatusMessage({ type: 'success', text: 'تم حفظ رابط الخلفية وتطبيقه على كامل الموقع.' });
+      setStatusMessage({ type: 'success', text: 'تم حفظ رابط الخلفية وتطبيقه بدقته الكاملة.' });
     } else {
       setStatusMessage({ type: 'error', text: res.error || 'تعذّر حفظ رابط الخلفية.' });
+    }
+  };
+
+  const handleToggleClarityBoost = () => {
+    const nextBoost = !bgConfig.clarityBoost;
+    const res = updateBackground({
+      ...bgConfig,
+      clarityBoost: nextBoost,
+    });
+    if (res.ok) {
+      setStatusMessage({
+        type: 'success',
+        text: nextBoost
+          ? 'تم تفعيل تحسين الوضوح الخفيف (contrast 1.04 · saturate 1.05).'
+          : 'تم عرض الخلفية بألوانها الأصلية الصافية دون أي فلاتر.',
+      });
     }
   };
 
@@ -473,12 +492,12 @@ export const StyleSelectorModal: React.FC<StyleSelectorModalProps> = ({
                 {isCompressing ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>جاري ضغط الصورة وحفظها...</span>
+                    <span>جاري قراءة الصورة بالدقة الأصلية...</span>
                   </>
                 ) : (
                   <>
                     <Upload className="w-4 h-4" />
-                    <span>رفع صورة خلفية من الجهاز</span>
+                    <span>رفع صورة بالدقة الأصلية (بلا ضغط)</span>
                   </>
                 )}
               </button>
@@ -490,6 +509,32 @@ export const StyleSelectorModal: React.FC<StyleSelectorModalProps> = ({
               >
                 <RotateCcw className="w-4 h-4" />
                 <span>استعادة الافتراضي</span>
+              </button>
+            </div>
+
+            {/* Optional Safe Clarity Enhancement Toggle */}
+            <div className="rounded-2xl glass-azure-panel px-4 py-3 flex items-center justify-between gap-3">
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-xs sm:text-sm font-black text-white flex items-center gap-1.5">
+                  <Sparkles className="w-4 h-4 text-sky-100 shrink-0" />
+                  <span>تحسين طفيف للوضوح والتباين</span>
+                </div>
+                <p className="text-[11px] text-sky-50/80">
+                  يرفع الحدة بأمان عند الطلب (contrast 1.04 · saturate 1.05) مع بقاء الخلفية بلا غبش.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(bgConfig.clarityBoost)}
+                onClick={handleToggleClarityBoost}
+                className={`px-3.5 py-1.5 rounded-full text-xs font-black transition-all cursor-pointer whitespace-nowrap shrink-0 border ${
+                  bgConfig.clarityBoost
+                    ? 'bg-white text-[#1b3268] border-white shadow'
+                    : 'glass-pill text-white border-white/30'
+                }`}
+              >
+                {bgConfig.clarityBoost ? 'مفعّل' : 'متوقف (أصلي)'}
               </button>
             </div>
 
@@ -536,13 +581,13 @@ export const StyleSelectorModal: React.FC<StyleSelectorModalProps> = ({
                         <img
                           src={trimmedUrl}
                           alt="معاينة خلفية الموقع"
-                          className="w-full h-full object-cover"
+                          style={{ imageRendering: 'auto' }}
+                          className="aniverse-global-bg-layer w-full h-full object-cover opacity-100"
                           onError={() => setPreviewError(true)}
                           referrerPolicy="no-referrer"
                         />
-                        <div className="absolute inset-0 bg-gradient-to-t from-[#163676]/60 via-transparent to-transparent" />
-                        <div className="absolute bottom-2.5 right-3 glass-pill px-2.5 py-1 rounded-full text-[11px] font-bold text-white">
-                          معاينة الشكل مع الزجاج الأزرق
+                        <div className="absolute bottom-2.5 right-3 glass-pill px-2.5 py-1 rounded-full text-[11px] font-bold text-white whitespace-nowrap shrink-0">
+                          معاينة بالدقة الكاملة
                         </div>
                       </>
                     ) : (

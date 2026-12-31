@@ -24,7 +24,8 @@ import {
   Lock,
   KeyRound,
   Eye,
-  EyeOff
+  EyeOff,
+  Sun
 } from 'lucide-react';
 import { ALL_MEDIA_WORKS } from '../data/mockData.ts';
 import {
@@ -41,6 +42,7 @@ import {
   downloadEpisodeSourcesBackupFile,
   importCustomSourcesBackup,
   syncAllLocalSourcesToCloud,
+  syncEpisodeSourcesFromServer,
   convertSrtToVtt,
   createVttBlobUrl,
   BackupDriveLink,
@@ -51,7 +53,6 @@ import {
 import { User } from 'firebase/auth';
 import {
   ADMIN_EMAIL,
-  isFirestoreOfflineError,
   isVerifiedAdminUser,
   signInWithGoogleAdmin,
   signOutAdmin,
@@ -60,11 +61,14 @@ import {
 import {
   CUSTOM_WORKS_UPDATED_EVENT,
   formatCloudErrorMessage,
+  syncAllLocalCustomWorksToCloudAndServer,
+  syncCustomWorksFromCloud,
 } from '../utils/customWorks.ts';
 import {
   CATALOG_OVERRIDES_UPDATED_EVENT,
   getAllEffectiveMediaWorks,
   getEffectiveWorksByCategory,
+  syncCatalogOverridesFromCloud,
 } from '../utils/catalogOverrides.ts';
 import {
   AdminCatalogManager,
@@ -77,6 +81,22 @@ import {
   getDefaultAccessGateConfig,
   saveAccessGateSettings,
 } from '../utils/accessGate.ts';
+import {
+  applyWallpaperBrightnessCss,
+  DEFAULT_WALLPAPER_BRIGHTNESS,
+  getSavedGlobalWallpaperState,
+  getSavedWallpaperBrightness,
+  MAX_WALLPAPER_BRIGHTNESS,
+  MIN_WALLPAPER_BRIGHTNESS,
+  saveGlobalWallpaperBrightness,
+  saveGlobalWallpaperSetting,
+  syncGlobalWallpaperBrightness,
+} from '../utils/wallpaperBrightness.ts';
+import {
+  isValidBackgroundImageUrl,
+  readOriginalImageFileAsDataUrl,
+} from '../utils/siteBackground.ts';
+import animeSkyBg from '../assets/images/anime_sky_backdrop_1798711303904.jpg';
 
 interface AdminMediaDashboardProps {
   isOpen: boolean;
@@ -104,7 +124,7 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
   const [englishVttInput, setEnglishVttInput] = useState<string>('/subtitles/english.vtt');
   const [customTracks, setCustomTracks] = useState<SubtitleTrack[]>([]);
   const [activeTab, setActiveTab] = useState<
-    'editor' | 'catalog' | 'episodes' | 'overview' | 'backup' | 'security'
+    'editor' | 'catalog' | 'episodes' | 'overview' | 'backup' | 'appearance' | 'security'
   >('editor');
   const [saveToast, setSaveToast] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -126,8 +146,33 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
   const [savingGate, setSavingGate] = useState<boolean>(false);
   const [gateError, setGateError] = useState<string | null>(null);
 
+  // Global Wallpaper Brightness & Lossless Wallpaper state
+  const [brightnessDraft, setBrightnessDraft] = useState<number>(() =>
+    getSavedWallpaperBrightness()
+  );
+  const [savingBrightness, setSavingBrightness] = useState<boolean>(false);
+  const [brightnessFeedback, setBrightnessFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [globalWallpaperUrl, setGlobalWallpaperUrl] = useState<string>(
+    () => getSavedGlobalWallpaperState().wallpaperUrl
+  );
+  const [globalWallpaperInput, setGlobalWallpaperInput] = useState<string>(
+    () => getSavedGlobalWallpaperState().wallpaperUrl
+  );
+  const [globalClarityBoost, setGlobalClarityBoost] = useState<boolean>(
+    () => getSavedGlobalWallpaperState().wallpaperClarityBoost
+  );
+  const [savingGlobalWallpaper, setSavingGlobalWallpaper] = useState<boolean>(false);
+  const [globalWallpaperFeedback, setGlobalWallpaperFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
+  const adminWallpaperFileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const handleUpdate = () => setVersionTick((v) => v + 1);
@@ -153,16 +198,7 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
     }
     if (isOpen) {
       setSaveError(null);
-      if (authUser && isVerifiedAdminUser(authUser)) {
-        void syncAllLocalSourcesToCloud({ silentOffline: true }).catch((err) => {
-          if (isFirestoreOfflineError(err)) {
-            console.warn('Auto cloud migration deferred while offline.');
-          } else {
-            console.error('Auto cloud migration error:', err);
-          }
-        });
-      }
-      void fetchAccessGateConfig()
+      void fetchAccessGateConfig({ checkCloud: isVerifiedAdminUser(authUser) })
         .then((cfg) => {
           setGateConfig(cfg);
           setGateEnabledInput(cfg.enabled);
@@ -171,6 +207,23 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
         .catch(() => {
           // Keep default config UI on offline/read errors
         });
+      setBrightnessFeedback(null);
+      setGlobalWallpaperFeedback(null);
+      void syncGlobalWallpaperBrightness({
+        includeFirestore: isVerifiedAdminUser(authUser),
+      })
+        .then((val) => {
+          setBrightnessDraft(val);
+          const gw = getSavedGlobalWallpaperState();
+          setGlobalWallpaperUrl(gw.wallpaperUrl);
+          setGlobalWallpaperInput(gw.wallpaperUrl);
+          setGlobalClarityBoost(gw.wallpaperClarityBoost);
+        })
+        .catch(() => {
+          // Keep cached brightness & wallpaper safely
+        });
+    } else if (!isOpen) {
+      applyWallpaperBrightnessCss(getSavedWallpaperBrightness());
     }
   }, [isOpen, initialSeriesId, initialEpisodeId, authUser]);
 
@@ -301,12 +354,7 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
     try {
       const user = await signInWithGoogleAdmin();
       if (isVerifiedAdminUser(user)) {
-        const { syncedCount } = await syncAllLocalSourcesToCloud({ silentOffline: true });
-        setSaveToast(
-          syncedCount > 0
-            ? `تم تسجيل الدخول ورفع ${syncedCount} روابط سابقة إلى سحابة Firebase للأبد!`
-            : 'تم تسجيل الدخول! أي رابط تحفظه الآن يُخزَّن في سحابة Firebase للأبد.'
-        );
+        setSaveToast('تم تسجيل الدخول بحساب المالك! يمكنك المزامنة يدوياً أو حفظ أعمالك الآن.');
         setTimeout(() => setSaveToast(null), 4500);
       }
     } catch (err) {
@@ -317,18 +365,44 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
   };
 
   const handleManualCloudSync = async () => {
+    if (!isVerifiedAdminUser(authUser)) {
+      setAuthError('المزامنة السحابية متاحة لحساب المشرف الموثق فقط.');
+      return;
+    }
     setSyncingCloud(true);
     setAuthError(null);
     try {
-      const { syncedCount } = await syncAllLocalSourcesToCloud();
-      setSaveToast(
-        syncedCount > 0
-          ? `تمت مزامنة ${syncedCount} حلقة إلى سحابة Firebase الدائمة بنجاح!`
-          : 'جميع روابطك محفوظة بالفعل ومزامنة في سحابة Firebase الدائمة!'
-      );
-      setTimeout(() => setSaveToast(null), 4000);
+      const [localWorksMirror] = await Promise.all([
+        syncAllLocalCustomWorksToCloudAndServer(),
+        syncCustomWorksFromCloud({ forceRefresh: true, includeFirestore: true }),
+        syncCatalogOverridesFromCloud({ forceRefresh: true, includeFirestore: true }),
+        syncEpisodeSourcesFromServer({ includeFirestore: true }),
+      ]);
+
+      let episodesSyncedCount = 0;
+      try {
+        const res = await syncAllLocalSourcesToCloud({ silentOffline: true });
+        episodesSyncedCount = res.syncedCount;
+      } catch {
+        // Keep local/server episode sources safely even if cloud quota reached
+      }
+
+      if (localWorksMirror.cloudError && /quota|resource-exhausted/i.test(localWorksMirror.cloudError)) {
+        setSaveToast(
+          localWorksMirror.serverMirrored
+            ? 'تم حفظ المسلسلات والأعمال على كاش السيرفر بأمان (حصة Firestore اليومية مكتملة مؤقتاً دون أي حذف).'
+            : 'تم الاحتفاظ بالمسلسلات والأعمال محلياً بأمان (حصة Firestore اليومية مكتملة مؤقتاً).'
+        );
+      } else {
+        setSaveToast(
+          `تمت المزامنة اليدوية بنجاح (${localWorksMirror.totalLocal} أعمال مخصصة${
+            episodesSyncedCount > 0 ? ` · ${episodesSyncedCount} حلقة جديدة` : ''
+          }).`
+        );
+      }
+      setTimeout(() => setSaveToast(null), 5000);
     } catch (err) {
-      setAuthError(formatCloudErrorMessage(err, 'حدث خطأ أثناء المزامنة مع السحابة'));
+      setAuthError(formatCloudErrorMessage(err, 'حدث خطأ أثناء المزامنة اليدوية مع السحابة'));
     } finally {
       setSyncingCloud(false);
     }
@@ -699,6 +773,18 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
           </button>
 
           <button
+            onClick={() => setActiveTab('appearance')}
+            className={`py-3 px-3.5 border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+              activeTab === 'appearance'
+                ? 'border-sky-400 text-sky-400'
+                : 'border-transparent text-neutral-400 hover:text-white'
+            }`}
+          >
+            <Sun className="w-4 h-4" />
+            <span>سطوع الخلفية</span>
+          </button>
+
+          <button
             onClick={() => setActiveTab('security')}
             className={`py-3 px-3.5 border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
               activeTab === 'security'
@@ -723,6 +809,8 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
                 setSelectedSeriesId(sid);
                 setActiveTab('episodes');
               }}
+              onManualCloudSync={handleManualCloudSync}
+              syncingCloud={syncingCloud}
               onOpenCreateWork={
                 onOpenCreateWork
                   ? () => {
@@ -1371,6 +1459,419 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
                   <span>تحديث المعاينة</span>
                 </button>
               </div>
+            </div>
+          )}
+
+          {activeTab === 'appearance' && (
+            <div className="space-y-5">
+              <div className="p-4 rounded-2xl bg-neutral-950 border border-neutral-800 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Sun className="w-4 h-4 text-sky-400 shrink-0" />
+                    <h3 className="text-sm font-bold text-white">
+                      التحكم العام في سطوع خلفية الموقع (Wallpaper Brightness)
+                    </h3>
+                  </div>
+
+                  <span className="text-xs font-mono font-black px-3 py-1 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/35 tabular-nums whitespace-nowrap shrink-0">
+                    {brightnessDraft}%
+                  </span>
+                </div>
+
+                <p className="text-xs text-neutral-400 leading-relaxed">
+                  ضبط سطوع الخلفية وتعميمه تلقائياً على جميع المستخدمين على الحاسوب والهاتف مع حفظه محلياً لتقليل استهلاك قراءات قاعدة البيانات.
+                </p>
+              </div>
+
+              {!isVerifiedAdminUser(authUser) ? (
+                <div className="p-4 rounded-xl bg-amber-950/30 border border-amber-500/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <span>
+                    لتعديل الخلفية العامة أو سطوعها وتعميمهما على جميع الزوار، يرجى تسجيل الدخول بحساب المالك ({ADMIN_EMAIL}) أولاً.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleGoogleLogin}
+                    disabled={authLoading}
+                    className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 font-black text-xs cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    {authLoading ? 'جاري الفتح...' : 'تسجيل دخول المالك (Google)'}
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {/* Global Admin Wallpaper Uploader (Lossless, Zero Blur, Cached Locally) */}
+                  <div className="space-y-4 bg-neutral-950 p-4 rounded-2xl border border-neutral-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-sm font-bold text-white">
+                          خلفية الموقع العامة (بأعلى حدة وألوانها الكاملة لجميع الزوار)
+                        </h4>
+                        <p className="text-[11px] text-neutral-400 mt-0.5 leading-relaxed">
+                          تُرفع الصورة وتُعرض بدقتها الأصلية دون تصغير عبر canvas أو ضغط، ودون أي غبش (blur)، وتُحفظ في الكاش المحلي.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={savingGlobalWallpaper}
+                        onClick={async () => {
+                          setSavingGlobalWallpaper(true);
+                          setGlobalWallpaperFeedback(null);
+                          try {
+                            const nextBoost = !globalClarityBoost;
+                            const res = await saveGlobalWallpaperSetting({
+                              mode: 'clarity-only',
+                              clarityBoost: nextBoost,
+                            });
+                            if (res.ok) {
+                              setGlobalClarityBoost(res.state.wallpaperClarityBoost);
+                            }
+                            setGlobalWallpaperFeedback({
+                              type: res.ok ? 'success' : 'error',
+                              text: res.message,
+                            });
+                          } finally {
+                            setSavingGlobalWallpaper(false);
+                          }
+                        }}
+                        className={`px-3 py-1.5 rounded-full text-[11px] font-bold border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          globalClarityBoost
+                            ? 'bg-sky-500 text-white border-sky-400'
+                            : 'bg-neutral-900 text-neutral-300 border-neutral-700 hover:border-neutral-500'
+                        }`}
+                      >
+                        {globalClarityBoost
+                          ? 'تحسين الوضوح الخفيف: مفعّل (1.04 / 1.05)'
+                          : 'تحسين الوضوح الخفيف: متوقف (أصلي)'}
+                      </button>
+                    </div>
+
+                    <input
+                      ref={adminWallpaperFileRef}
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        setSavingGlobalWallpaper(true);
+                        setGlobalWallpaperFeedback(null);
+                        try {
+                          const original = await readOriginalImageFileAsDataUrl(file);
+                          if (original.ok === false) {
+                            setGlobalWallpaperFeedback({ type: 'error', text: original.error });
+                            return;
+                          }
+                          const res = await saveGlobalWallpaperSetting({
+                            mode: 'upload',
+                            dataUrl: original.dataUrl,
+                            clarityBoost: globalClarityBoost,
+                          });
+                          if (res.ok) {
+                            setGlobalWallpaperUrl(res.state.wallpaperUrl);
+                            setGlobalWallpaperInput(res.state.wallpaperUrl);
+                            setSaveToast(res.message);
+                            setTimeout(() => setSaveToast(null), 4500);
+                          }
+                          setGlobalWallpaperFeedback({
+                            type: res.ok ? 'success' : 'error',
+                            text: res.message,
+                          });
+                        } finally {
+                          setSavingGlobalWallpaper(false);
+                          if (adminWallpaperFileRef.current) {
+                            adminWallpaperFileRef.current.value = '';
+                          }
+                        }
+                      }}
+                    />
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="url"
+                        dir="ltr"
+                        value={globalWallpaperInput}
+                        onChange={(e) => {
+                          setGlobalWallpaperInput(e.target.value);
+                          setGlobalWallpaperFeedback(null);
+                        }}
+                        placeholder="https://example.com/sharp-wallpaper.png"
+                        className="flex-1 min-w-0 bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-sky-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingGlobalWallpaper}
+                        onClick={async () => {
+                          const clean = globalWallpaperInput.trim();
+                          if (!isValidBackgroundImageUrl(clean)) {
+                            setGlobalWallpaperFeedback({
+                              type: 'error',
+                              text: 'يرجى إدخال رابط صورة مباشر صحيح يبدأ بـ https:// أو http://',
+                            });
+                            return;
+                          }
+                          setSavingGlobalWallpaper(true);
+                          setGlobalWallpaperFeedback(null);
+                          try {
+                            const res = await saveGlobalWallpaperSetting({
+                              mode: 'url',
+                              wallpaperUrl: clean,
+                              clarityBoost: globalClarityBoost,
+                            });
+                            if (res.ok) {
+                              setGlobalWallpaperUrl(res.state.wallpaperUrl);
+                              setSaveToast(res.message);
+                              setTimeout(() => setSaveToast(null), 4500);
+                            }
+                            setGlobalWallpaperFeedback({
+                              type: res.ok ? 'success' : 'error',
+                              text: res.message,
+                            });
+                          } finally {
+                            setSavingGlobalWallpaper(false);
+                          }
+                        }}
+                        className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        حفظ رابط الخلفية للجميع
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        disabled={savingGlobalWallpaper}
+                        onClick={() => adminWallpaperFileRef.current?.click()}
+                        className="px-4 py-2 rounded-xl bg-white hover:bg-sky-50 disabled:opacity-60 text-neutral-950 font-black text-xs flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Upload className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {savingGlobalWallpaper
+                            ? 'جاري الرفع بالدقة الأصلية...'
+                            : 'رفع صورة بدقتها الأصلية (PNG/JPG/WebP)'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={savingGlobalWallpaper}
+                        onClick={async () => {
+                          setSavingGlobalWallpaper(true);
+                          setGlobalWallpaperFeedback(null);
+                          try {
+                            const res = await saveGlobalWallpaperSetting({ mode: 'reset' });
+                            if (res.ok) {
+                              setGlobalWallpaperUrl('');
+                              setGlobalWallpaperInput('');
+                              setSaveToast(res.message);
+                              setTimeout(() => setSaveToast(null), 4500);
+                            }
+                            setGlobalWallpaperFeedback({
+                              type: res.ok ? 'success' : 'error',
+                              text: res.message,
+                            });
+                          } finally {
+                            setSavingGlobalWallpaper(false);
+                          }
+                        }}
+                        className="px-3.5 py-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 disabled:opacity-60 text-neutral-200 border border-neutral-700 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        استعادة خلفية السماء الافتراضية
+                      </button>
+                    </div>
+
+                    {globalWallpaperFeedback && (
+                      <div
+                        className={`p-3 rounded-xl border text-xs font-bold ${
+                          globalWallpaperFeedback.type === 'success'
+                            ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                            : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
+                        }`}
+                      >
+                        {globalWallpaperFeedback.text}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Live Brightness Control Layer */}
+                  <div className="space-y-4 bg-neutral-950 p-4 rounded-2xl border border-neutral-800">
+                    {/* Live Mini Preview */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-xs text-neutral-300 font-bold">
+                        <span>معاينة حية للخلفية الحادّة وطبقة السطوع المنفصلة:</span>
+                        <span className="font-mono tabular-nums text-sky-300">
+                          {brightnessDraft}%
+                        </span>
+                      </div>
+                      <div className="relative h-32 sm:h-40 rounded-2xl overflow-hidden border border-neutral-700 bg-[#142e69]">
+                        <img
+                          src={globalWallpaperUrl || animeSkyBg}
+                          alt="معاينة سطوع الخلفية"
+                          referrerPolicy="no-referrer"
+                          style={{
+                            imageRendering: 'auto',
+                            filter: 'var(--aniverse-bg-filter)',
+                          }}
+                          className="aniverse-global-bg-layer w-full h-full object-cover opacity-100"
+                        />
+                        <div className="aniverse-global-bg-dimmer absolute inset-0 transition-[background-color] duration-150" />
+                        <div className="absolute bottom-3 right-3 px-3 py-1 rounded-full bg-white/20 backdrop-blur-md border border-white/30 text-white text-[11px] font-bold whitespace-nowrap shrink-0 tabular-nums">
+                          السطوع المحدّد: {brightnessDraft}%
+                        </div>
+                      </div>
+                    </div>
+
+                  {/* Range Slider 20% to 100% */}
+                  <div className="space-y-2.5 pt-1">
+                    <div className="flex items-center justify-between text-xs text-neutral-300">
+                      <span className="font-bold">شريط التحكم بالسطوع:</span>
+                      <span className="text-[11px] text-neutral-400 tabular-nums">
+                        من {MIN_WALLPAPER_BRIGHTNESS}% (هادئ) إلى {MAX_WALLPAPER_BRIGHTNESS}% (ساطع)
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-3" dir="ltr">
+                      <span className="text-[11px] font-mono text-neutral-400 tabular-nums shrink-0">
+                        {MIN_WALLPAPER_BRIGHTNESS}%
+                      </span>
+                      <input
+                        type="range"
+                        min={MIN_WALLPAPER_BRIGHTNESS}
+                        max={MAX_WALLPAPER_BRIGHTNESS}
+                        step={5}
+                        value={brightnessDraft}
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          setBrightnessDraft(next);
+                          setBrightnessFeedback(null);
+                          applyWallpaperBrightnessCss(next);
+                        }}
+                        aria-label="نسبة سطوع الخلفية"
+                        className="w-full accent-sky-400 cursor-pointer"
+                      />
+                      <span className="text-[11px] font-mono text-neutral-400 tabular-nums shrink-0">
+                        {MAX_WALLPAPER_BRIGHTNESS}%
+                      </span>
+                    </div>
+
+                    {/* Quick Presets */}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      {[
+                        { val: 25, label: '25% ليلي' },
+                        { val: 50, label: '50% مريح' },
+                        { val: 75, label: '75% متوازن' },
+                        { val: 100, label: '100% ساطع' },
+                      ].map((preset) => (
+                        <button
+                          key={preset.val}
+                          type="button"
+                          onClick={() => {
+                            setBrightnessDraft(preset.val);
+                            setBrightnessFeedback(null);
+                            applyWallpaperBrightnessCss(preset.val);
+                          }}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                            brightnessDraft === preset.val
+                              ? 'bg-sky-500 text-white border-sky-400 shadow'
+                              : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-300 border-neutral-700'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {brightnessFeedback && (
+                    <div
+                      className={`p-3 rounded-xl border text-xs font-bold ${
+                        brightnessFeedback.type === 'success'
+                          ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                          : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
+                      }`}
+                    >
+                      {brightnessFeedback.text}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-neutral-800">
+                    <button
+                      type="button"
+                      disabled={savingBrightness}
+                      onClick={async () => {
+                        setSavingBrightness(true);
+                        setBrightnessFeedback(null);
+                        try {
+                          const res = await saveGlobalWallpaperBrightness(brightnessDraft);
+                          setBrightnessDraft(res.brightness);
+                          setBrightnessFeedback({
+                            type: res.ok ? 'success' : 'error',
+                            text: res.message,
+                          });
+                          if (res.ok) {
+                            setSaveToast(res.message);
+                            setTimeout(() => setSaveToast(null), 4500);
+                          }
+                        } catch (err) {
+                          setBrightnessFeedback({
+                            type: 'error',
+                            text:
+                              err instanceof Error
+                                ? err.message
+                                : 'تعذر حفظ سطوع الخلفية وتعميمه.',
+                          });
+                        } finally {
+                          setSavingBrightness(false);
+                        }
+                      }}
+                      className="px-5 py-2.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-lg transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Save className="w-4 h-4 shrink-0" />
+                      <span>
+                        {savingBrightness
+                          ? 'جاري الحفظ والتعميم...'
+                          : 'حفظ وتعميم السطوع على الجميع'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={savingBrightness}
+                      onClick={async () => {
+                        setSavingBrightness(true);
+                        setBrightnessFeedback(null);
+                        setBrightnessDraft(DEFAULT_WALLPAPER_BRIGHTNESS);
+                        try {
+                          const res = await saveGlobalWallpaperBrightness(
+                            DEFAULT_WALLPAPER_BRIGHTNESS
+                          );
+                          setBrightnessFeedback({
+                            type: res.ok ? 'success' : 'error',
+                            text: res.message,
+                          });
+                          if (res.ok) {
+                            setSaveToast(res.message);
+                            setTimeout(() => setSaveToast(null), 4500);
+                          }
+                        } catch (err) {
+                          setBrightnessFeedback({
+                            type: 'error',
+                            text:
+                              err instanceof Error
+                                ? err.message
+                                : 'تعذر استعادة السطوع الافتراضي.',
+                          });
+                        } finally {
+                          setSavingBrightness(false);
+                        }
+                      }}
+                      className="px-4 py-2 rounded-xl bg-neutral-800 hover:bg-neutral-700 disabled:opacity-60 text-neutral-200 border border-neutral-700 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      استعادة 100%
+                    </button>
+                  </div>
+                </div>
+                </div>
+              )}
             </div>
           )}
 

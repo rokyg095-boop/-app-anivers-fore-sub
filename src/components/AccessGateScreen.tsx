@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Eye,
@@ -15,12 +15,18 @@ import {
   AccessGateConfig,
   verifyAndUnlockPasscode,
 } from '../utils/accessGate.ts';
+import { useGlobalWallpaperBrightness } from '../utils/wallpaperBrightness.ts';
+import {
+  resolveSiteBackgroundImageUrl,
+  useSiteBackground,
+} from '../utils/siteBackground.ts';
 import {
   classifyFirebaseAuthError,
   AuthErrorKind,
   registerWithEmailAccount,
+  resolveGoogleRedirectResult,
   signInWithEmailAccount,
-  signInWithGoogleUser,
+  signInWithGoogleWithRedirectFallback,
 } from '../firebase.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 import animeSkyBg from '../assets/images/anime_sky_backdrop_1798711303904.jpg';
@@ -36,6 +42,9 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
   gateConfig,
   onUnlocked,
 }) => {
+  useGlobalWallpaperBrightness();
+  const [siteBgConfig] = useSiteBackground();
+  const activeGateWallpaper = resolveSiteBackgroundImageUrl(siteBgConfig) || animeSkyBg;
   const [mode, setMode] = useState<AuthMode>('signin');
   const [displayName, setDisplayName] = useState<string>('');
   const [email, setEmail] = useState<string>('');
@@ -43,6 +52,7 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
   const [showPassword, setShowPassword] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [googleLoading, setGoogleLoading] = useState<boolean>(false);
+  const [redirectStatusNote, setRedirectStatusNote] = useState<string | null>(null);
 
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorKind, setErrorKind] = useState<AuthErrorKind | null>(null);
@@ -53,10 +63,29 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
   const [showCode, setShowCode] = useState<boolean>(false);
   const [checkingCode, setCheckingCode] = useState<boolean>(false);
 
+  useEffect(() => {
+    let active = true;
+    void resolveGoogleRedirectResult().then((res) => {
+      if (!active) return;
+      if (res.user) {
+        onUnlocked();
+      } else if (res.error && res.error.kind !== 'cancelled') {
+        setErrorKind(res.error.kind);
+        setErrorMsg(res.error.messageAr);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [onUnlocked]);
+
   const clearError = () => {
     if (errorMsg) {
       setErrorMsg(null);
       setErrorKind(null);
+    }
+    if (redirectStatusNote) {
+      setRedirectStatusNote(null);
     }
   };
 
@@ -96,8 +125,14 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
     setGoogleLoading(true);
     clearError();
     try {
-      await signInWithGoogleUser();
-      onUnlocked();
+      const result = await signInWithGoogleWithRedirectFallback();
+      if (result.redirected) {
+        setRedirectStatusNote('تم حظر النافذة المنبثقة — جاري تحويلك مباشرة لصفحة تسجيل دخول Google...');
+        return;
+      }
+      if (result.user) {
+        onUnlocked();
+      }
     } catch (err) {
       const classified = classifyFirebaseAuthError(err);
       setErrorKind(classified.kind);
@@ -144,14 +179,19 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
       }}
       dir="rtl"
     >
-      {/* Bright Sky Anime Backdrop */}
+      {/* Sharp Unblurred Sky / Global Admin Wallpaper */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden" aria-hidden="true">
         <img
-          src={animeSkyBg}
+          src={activeGateWallpaper}
           alt=""
-          className="w-full h-full object-cover scale-105 brightness-110 saturate-125 contrast-105 opacity-85"
+          referrerPolicy="no-referrer"
+          style={{
+            imageRendering: 'auto',
+            filter: 'var(--aniverse-bg-filter)',
+          }}
+          className="aniverse-global-bg-layer w-full h-full object-cover opacity-100"
         />
-        <div className="absolute inset-0 bg-gradient-to-b from-[#1e4c9c]/32 via-[#3278d2]/20 to-[#1a438d]/42" />
+        <div className="aniverse-global-bg-dimmer absolute inset-0 transition-[background-color] duration-200" />
       </div>
 
       <div className="relative w-full max-w-md glass-modal-panel rounded-[28px] p-6 sm:p-8 space-y-5 my-4">
@@ -318,6 +358,12 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
             </div>
           </div>
 
+          {redirectStatusNote && (
+            <div className="p-3 rounded-2xl border bg-sky-950/40 border-sky-200/50 text-sky-50 text-xs font-bold text-center">
+              {redirectStatusNote}
+            </div>
+          )}
+
           {errorMsg && (
             <div
               role="alert"
@@ -326,7 +372,7 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
                   ? 'bg-sky-950/45 border-sky-200/50 text-sky-50'
                   : errorKind === 'credentials'
                   ? 'bg-rose-950/45 border-rose-200/50 text-rose-50'
-                  : 'bg-amber-950/40 border-amber-200/50 text-amber-50'
+                  : 'bg-amber-950/45 border-amber-200/55 text-amber-50'
               }`}
             >
               {errorKind === 'network' ? (
@@ -339,9 +385,9 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
                   {errorKind === 'network'
                     ? 'مشكلة اتصال مؤقتة'
                     : errorKind === 'credentials'
-                    ? 'تحقق من بيانات الدخول'
+                    ? 'بيانات الدخول غير صحيحة'
                     : errorKind === 'config'
-                    ? 'إعداد مطلوب في Firebase'
+                    ? 'إعداد مطلوب في لوحة Firebase'
                     : 'تعذّر تسجيل الدخول'}
                 </div>
                 <div>{errorMsg}</div>

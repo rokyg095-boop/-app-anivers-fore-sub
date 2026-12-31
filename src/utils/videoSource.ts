@@ -425,7 +425,9 @@ export function attachRealtimeCloudListener(): () => void {
 /**
  * Syncs saved episode links from both backend disk API and Firestore cloud storage.
  */
-export async function syncEpisodeSourcesFromServer(): Promise<Record<string, CustomEpisodeConfig>> {
+export async function syncEpisodeSourcesFromServer(
+  options: { includeFirestore?: boolean } = {}
+): Promise<Record<string, CustomEpisodeConfig>> {
   if (typeof window === 'undefined') return inMemorySources;
 
   let serverSources: Record<string, CustomEpisodeConfig> = {};
@@ -442,10 +444,12 @@ export async function syncEpisodeSourcesFromServer(): Promise<Record<string, Cus
   }
 
   let cloudSources: Record<string, CustomEpisodeConfig> = {};
-  try {
-    cloudSources = await fetchEpisodeSourcesFromCloud();
-  } catch (err) {
-    console.warn('Cloud sync warning:', err);
+  if (options.includeFirestore) {
+    try {
+      cloudSources = await fetchEpisodeSourcesFromCloud();
+    } catch (err) {
+      console.warn('Manual episode sources cloud sync warning:', err);
+    }
   }
 
   const localSources = readLocalStorageSources();

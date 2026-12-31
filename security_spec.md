@@ -5,7 +5,8 @@
 - Public visitors may read (`get` / `list`) ONLY documents where `isPublic == true`. Visitors may NEVER write, modify, or delete any document.
 - Only verified admins (`request.auth.token.email_verified == true` AND either bootstrapped admin email `rokyg095@gmail.com` or trusted `admins/{uid}` document) can write to `episodeSources` or manage `admins`.
 - Arrays (`backupDriveLinks`, `subtitles`) are strictly bounded to `.size() <= 10` and element-checked when non-empty.
-- Zero PII (`email`, `phone`, `address`) is stored in public collections (`episodeSources`).
+- `siteSettings/globalAppearance` enforces strict keys (`settingId`, `wallpaperBrightness`, `isPublic`, `updatedByUid`, `createdAt`, `updatedAt`), integer range `20..100` for `wallpaperBrightness`, server timestamps, and admin-only writes (`isAdmin()`).
+- Zero PII (`email`, `phone`, `address`) is stored in public collections (`episodeSources`, `siteSettings`).
 
 ## 2. Dirty Dozen Payloads (Must Return PERMISSION_DENIED)
 1. **Unauthenticated Create on `episodeSources/at-s1-ep1`**: Rejects unauthenticated write.

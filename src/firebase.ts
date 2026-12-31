@@ -3,11 +3,13 @@ import {
   browserLocalPersistence,
   createUserWithEmailAndPassword,
   getAuth,
+  getRedirectResult,
   GoogleAuthProvider,
   onAuthStateChanged,
   setPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   User,
@@ -198,21 +200,27 @@ export function classifyFirebaseAuthError(error: unknown): ClassifiedAuthError {
   if (code === 'auth/popup-blocked') {
     return {
       kind: 'config',
-      messageAr: 'قام المتصفح بحظر النافذة المنبثقة. اسمح بالنوافذ المنبثقة أو استخدم الدخول بالبريد الإلكتروني.',
+      messageAr:
+        'قام المتصفح بحظر النافذة المنبثقة (popup-blocked). جاري التحويل لطريقة الدخول البديلة أو استخدم البريد الإلكتروني.',
     };
   }
 
   if (code === 'auth/operation-not-allowed') {
     return {
       kind: 'config',
-      messageAr: 'طريقة تسجيل الدخول هذه غير مفعّلة بعد في إعدادات Authentication داخل لوحة Firebase.',
+      messageAr:
+        'مزوّد الدخول غير مفعّل في Firebase (operation-not-allowed). فعّل Email/Password وGoogle من Authentication → Sign-in method.',
     };
   }
 
   if (code === 'auth/unauthorized-domain') {
+    const host =
+      typeof window !== 'undefined' && window.location.hostname
+        ? window.location.hostname
+        : 'نطاق الموقع الحالي';
     return {
       kind: 'config',
-      messageAr: 'نطاق هذا الموقع غير مضاف ضمن النطاقات المسموحة (Authorized domains) في لوحة Firebase.',
+      messageAr: `النطاق غير مصرح به في Firebase (unauthorized-domain). أضف «${host}» إلى Authentication → Settings → Authorized domains.`,
     };
   }
 
@@ -298,6 +306,58 @@ export async function signInWithGoogleUser(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);
   saveLocalAuthSessionMarker(result.user);
   return result.user;
+}
+
+export async function signInWithGoogleWithRedirectFallback(): Promise<{
+  user: User | null;
+  redirected: boolean;
+}> {
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    saveLocalAuthSessionMarker(result.user);
+    return { user: result.user, redirected: false };
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code || '')
+        : '';
+    if (
+      code === 'auth/popup-blocked' ||
+      code === 'auth/operation-not-supported-in-this-environment'
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      return { user: null, redirected: true };
+    }
+    throw err;
+  }
+}
+
+let redirectResultPromise: Promise<{ user: User | null; error?: ClassifiedAuthError }> | null =
+  null;
+
+export function resolveGoogleRedirectResult(): Promise<{
+  user: User | null;
+  error?: ClassifiedAuthError;
+}> {
+  if (typeof window === 'undefined') {
+    return Promise.resolve({ user: null });
+  }
+  if (redirectResultPromise) return redirectResultPromise;
+
+  redirectResultPromise = getRedirectResult(auth)
+    .then((result) => {
+      if (result?.user) {
+        saveLocalAuthSessionMarker(result.user);
+        return { user: result.user };
+      }
+      return { user: null };
+    })
+    .catch((err) => ({
+      user: null,
+      error: classifyFirebaseAuthError(err),
+    }));
+
+  return redirectResultPromise;
 }
 
 export async function signInWithGoogleAdmin(): Promise<User> {

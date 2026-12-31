@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { Readable } from 'stream';
@@ -10,7 +11,16 @@ const __dirname = path.dirname(__filename);
 
 const DATA_FILE_PATH = path.resolve(__dirname, 'src', 'data', 'savedEpisodeSources.json');
 const BACKUP_FILE_PATH = path.resolve(__dirname, 'src', 'data', 'savedEpisodeSources.backup.json');
+const CUSTOM_WORKS_FILE_PATH = path.resolve(__dirname, 'src', 'data', 'savedCustomWorks.json');
+const CUSTOM_WORKS_BACKUP_PATH = path.resolve(__dirname, 'src', 'data', 'savedCustomWorks.backup.json');
+const SITE_SETTINGS_FILE_PATH = path.resolve(__dirname, 'src', 'data', 'savedSiteSettings.json');
+const SITE_SETTINGS_BACKUP_PATH = path.resolve(__dirname, 'src', 'data', 'savedSiteSettings.backup.json');
+const ADMIN_WALLPAPER_ASSET_DIR = path.resolve(__dirname, 'src', 'data');
+const ADMIN_WALLPAPER_META_FILE = path.resolve(__dirname, 'src', 'data', 'adminWallpaperAsset.json');
 const TMDB_MAPPINGS_PATH = path.resolve(__dirname, 'src', 'data', 'tmdbMappings.json');
+const TMDB_DISCOVER_CACHE_PATH = path.resolve(__dirname, 'src', 'data', 'tmdbDiscoverCache.json');
+const FIREBASE_PROJECT_ID = 'rock-science-qlvvl';
+const OWNER_ADMIN_EMAIL = 'rokyg095@gmail.com';
 const DIST_DIR = path.resolve(__dirname, 'dist');
 const PORT = Number(process.env.PORT) || 3000;
 const TMDB_API_BASE = 'https://api.themoviedb.org/3';
@@ -80,6 +90,57 @@ function writeTmdbMappingsToDisk(mappings: Record<string, TmdbMappingEntry>): vo
     fs.renameSync(tmp, TMDB_MAPPINGS_PATH);
   } catch (err) {
     console.warn('Could not persist tmdbMappings.json:', err);
+  }
+}
+
+interface TmdbDiscoverCacheEntry {
+  expiresAt: number;
+  savedAt: number;
+  payload: Record<string, unknown>;
+}
+
+const TMDB_DISCOVER_CACHE_TTL_MS = 15 * 60 * 1000;
+const TMDB_DISCOVER_CACHE_MAX_ENTRIES = 160;
+const tmdbDiscoverCache = new Map<string, TmdbDiscoverCacheEntry>();
+let tmdbDiscoverCacheHydrated = false;
+
+function hydrateTmdbDiscoverCacheFromDisk(): void {
+  if (tmdbDiscoverCacheHydrated) return;
+  tmdbDiscoverCacheHydrated = true;
+  try {
+    if (!fs.existsSync(TMDB_DISCOVER_CACHE_PATH)) return;
+    const raw = fs.readFileSync(TMDB_DISCOVER_CACHE_PATH, 'utf8').trim();
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, TmdbDiscoverCacheEntry>;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    for (const [k, entry] of Object.entries(parsed)) {
+      if (
+        entry &&
+        typeof entry === 'object' &&
+        entry.payload &&
+        Array.isArray((entry.payload as { results?: unknown[] }).results)
+      ) {
+        tmdbDiscoverCache.set(k, entry);
+      }
+    }
+  } catch {
+    // non-fatal disk cache read failure
+  }
+}
+
+function writeTmdbDiscoverCacheToDisk(): void {
+  try {
+    const dir = path.dirname(TMDB_DISCOVER_CACHE_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const entries = Array.from(tmdbDiscoverCache.entries())
+      .sort((a, b) => (b[1].savedAt || 0) - (a[1].savedAt || 0))
+      .slice(0, TMDB_DISCOVER_CACHE_MAX_ENTRIES);
+    const serialized = Object.fromEntries(entries);
+    const tmp = `${TMDB_DISCOVER_CACHE_PATH}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(serialized), 'utf8');
+    fs.renameSync(tmp, TMDB_DISCOVER_CACHE_PATH);
+  } catch {
+    // non-fatal disk cache write failure
   }
 }
 
@@ -685,14 +746,530 @@ function writeSourcesToDisk(sources: Record<string, EpisodeSourceRecord>): void 
   }
 }
 
+interface ServerCustomWorkRecord {
+  workId: string;
+  category: 'anime' | 'movie' | 'dubbed' | 'tv';
+  title: string;
+  originalTitle: string;
+  coverImage: string;
+  bannerImage: string;
+  genres: string[];
+  dubStudio: string;
+  rating: number;
+  seasonsCount: number;
+  episodesCount: number;
+  synopsis: string;
+  updatedAt?: string;
+}
+
+const VALID_CUSTOM_WORK_ID_REGEX = /^[a-zA-Z0-9_-]{1,100}$/;
+
+function sanitizeServerCustomWork(rawWorkId: string, raw: unknown): ServerCustomWorkRecord | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const workId = String(obj.workId || rawWorkId || '').trim().slice(0, 100);
+  if (!VALID_CUSTOM_WORK_ID_REGEX.test(workId)) return null;
+
+  const rawCat = String(obj.category || 'anime');
+  const category: ServerCustomWorkRecord['category'] =
+    rawCat === 'movie' || rawCat === 'dubbed' || rawCat === 'tv' ? rawCat : 'anime';
+
+  const title = String(obj.title || '').trim().slice(0, 200);
+  const coverImage = String(obj.coverImage || '').trim().slice(0, 420000);
+  const synopsis = String(obj.synopsis || '').trim().slice(0, 4000);
+  if (!title) return null;
+
+  return {
+    workId,
+    category,
+    title,
+    originalTitle: String(obj.originalTitle || '').trim().slice(0, 200),
+    coverImage,
+    bannerImage: String(obj.bannerImage || coverImage).trim().slice(0, 420000),
+    genres: Array.isArray(obj.genres)
+      ? obj.genres.map((g) => String(g).trim().slice(0, 40)).filter(Boolean).slice(0, 8)
+      : [],
+    dubStudio: String(obj.dubStudio || 'فريق الموقع').trim().slice(0, 120),
+    rating:
+      typeof obj.rating === 'number' && Number.isFinite(obj.rating)
+        ? Math.min(10, Math.max(0, obj.rating))
+        : 9.0,
+    seasonsCount:
+      category === 'movie'
+        ? 1
+        : Math.min(30, Math.max(1, Math.round(Number(obj.seasonsCount) || 1))),
+    episodesCount:
+      category === 'movie'
+        ? 1
+        : Math.min(300, Math.max(1, Math.round(Number(obj.episodesCount) || 1))),
+    synopsis,
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt.slice(0, 64) : undefined,
+  };
+}
+
+function parseCustomWorksJson(raw: string): Record<string, ServerCustomWorkRecord> {
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, ServerCustomWorkRecord> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const sanitized = sanitizeServerCustomWork(key, value);
+      if (sanitized) out[sanitized.workId] = sanitized;
+      if (Object.keys(out).length >= 120) break;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function ensureCustomWorksFilesExist(): void {
+  const dir = path.dirname(CUSTOM_WORKS_FILE_PATH);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  if (!fs.existsSync(CUSTOM_WORKS_FILE_PATH)) {
+    fs.writeFileSync(CUSTOM_WORKS_FILE_PATH, '{}\n', 'utf8');
+  }
+  if (!fs.existsSync(CUSTOM_WORKS_BACKUP_PATH)) {
+    fs.writeFileSync(CUSTOM_WORKS_BACKUP_PATH, '{}\n', 'utf8');
+  }
+}
+
+function readCustomWorksFromDisk(): Record<string, ServerCustomWorkRecord> {
+  try {
+    ensureCustomWorksFilesExist();
+    const mainData = parseCustomWorksJson(fs.readFileSync(CUSTOM_WORKS_FILE_PATH, 'utf8'));
+    if (Object.keys(mainData).length > 0) return mainData;
+
+    const backupData = parseCustomWorksJson(fs.readFileSync(CUSTOM_WORKS_BACKUP_PATH, 'utf8'));
+    if (Object.keys(backupData).length > 0) {
+      fs.writeFileSync(CUSTOM_WORKS_FILE_PATH, `${JSON.stringify(backupData, null, 2)}\n`, 'utf8');
+      return backupData;
+    }
+    return mainData;
+  } catch {
+    try {
+      return parseCustomWorksJson(fs.readFileSync(CUSTOM_WORKS_BACKUP_PATH, 'utf8'));
+    } catch {
+      return {};
+    }
+  }
+}
+
+function writeCustomWorksToDisk(works: Record<string, ServerCustomWorkRecord>): void {
+  ensureCustomWorksFilesExist();
+  try {
+    const currentMain = parseCustomWorksJson(fs.readFileSync(CUSTOM_WORKS_FILE_PATH, 'utf8'));
+    if (Object.keys(currentMain).length > 0) {
+      const backupTemp = `${CUSTOM_WORKS_BACKUP_PATH}.tmp`;
+      fs.writeFileSync(backupTemp, `${JSON.stringify(currentMain, null, 2)}\n`, 'utf8');
+      fs.renameSync(backupTemp, CUSTOM_WORKS_BACKUP_PATH);
+    }
+  } catch {
+    // ignore backup pre-save error
+  }
+
+  const formatted = `${JSON.stringify(works, null, 2)}\n`;
+  const tempPath = `${CUSTOM_WORKS_FILE_PATH}.tmp`;
+  fs.writeFileSync(tempPath, formatted, 'utf8');
+  fs.renameSync(tempPath, CUSTOM_WORKS_FILE_PATH);
+
+  if (Object.keys(works).length > 0) {
+    const backupTemp = `${CUSTOM_WORKS_BACKUP_PATH}.tmp`;
+    fs.writeFileSync(backupTemp, formatted, 'utf8');
+    fs.renameSync(backupTemp, CUSTOM_WORKS_BACKUP_PATH);
+  }
+}
+
+let cachedGoogleCerts: { certs: Record<string, string>; expiresAt: number } = {
+  certs: {},
+  expiresAt: 0,
+};
+
+async function getGoogleSecureTokenCerts(): Promise<Record<string, string>> {
+  if (Date.now() < cachedGoogleCerts.expiresAt && Object.keys(cachedGoogleCerts.certs).length > 0) {
+    return cachedGoogleCerts.certs;
+  }
+  const resp = await fetch(
+    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com',
+    { signal: AbortSignal.timeout(5000) }
+  );
+  if (!resp.ok) {
+    throw new Error('Failed to fetch Google SecureToken public certificates');
+  }
+  const certs = (await resp.json()) as Record<string, string>;
+  const cacheControl = resp.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.min(21600, Math.max(60, Number(maxAgeMatch[1]))) : 3600;
+  cachedGoogleCerts = {
+    certs,
+    expiresAt: Date.now() + maxAgeSec * 1000,
+  };
+  return certs;
+}
+
+function decodeBase64Url(input: string): Buffer {
+  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  return Buffer.from(normalized + '='.repeat(padLen), 'base64');
+}
+
+async function verifyFirebaseAdminBearerToken(
+  req: express.Request
+): Promise<{ uid: string; email: string } | null> {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (!authHeader.toLowerCase().startsWith('bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+
+  try {
+    const [encodedHeader, encodedPayload, encodedSig] = parts;
+    const header = JSON.parse(decodeBase64Url(encodedHeader).toString('utf8')) as {
+      alg?: string;
+      kid?: string;
+    };
+    const payload = JSON.parse(decodeBase64Url(encodedPayload).toString('utf8')) as {
+      aud?: string;
+      iss?: string;
+      sub?: string;
+      exp?: number;
+      iat?: number;
+      email?: string;
+      email_verified?: boolean;
+    };
+
+    if (header.alg !== 'RS256' || !header.kid) return null;
+    const certs = await getGoogleSecureTokenCerts();
+    const certPem = certs[header.kid];
+    if (!certPem) return null;
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${encodedHeader}.${encodedPayload}`);
+    verifier.end();
+    const isSigValid = verifier.verify(certPem, decodeBase64Url(encodedSig));
+    if (!isSigValid) return null;
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (payload.aud !== FIREBASE_PROJECT_ID) return null;
+    if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) return null;
+    if (typeof payload.sub !== 'string' || !payload.sub) return null;
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec) return null;
+    if (typeof payload.iat === 'number' && payload.iat > nowSec + 300) return null;
+
+    const email = String(payload.email || '').trim().toLowerCase();
+    if (payload.email_verified !== true || email !== OWNER_ADMIN_EMAIL) return null;
+
+    return { uid: payload.sub, email };
+  } catch {
+    return null;
+  }
+}
+
 async function startServer(): Promise<void> {
   const app = express();
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   // Get all saved episode sources
   app.get('/api/episode-sources', (_req, res) => {
     const sources = readSourcesFromDisk();
     res.json({ ok: true, sources });
+  });
+
+  // Get server-cached custom works & TV series catalog mirror (instant fallback for mobile & quota limits)
+  app.get('/api/custom-works', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+    const works = readCustomWorksFromDisk();
+    res.json({ ok: true, works });
+  });
+
+  // Admin-only endpoint to mirror custom works to server disk for instant cross-device delivery
+  app.post('/api/custom-works/sync', async (req, res) => {
+    try {
+      const admin = await verifyFirebaseAdminBearerToken(req);
+      if (!admin) {
+        res.status(403).json({ ok: false, error: 'Admin verification required' });
+        return;
+      }
+
+      const incomingRaw = req.body?.works;
+      const allowEmpty = req.body?.allowEmpty === true;
+      if (!incomingRaw || typeof incomingRaw !== 'object' || Array.isArray(incomingRaw)) {
+        res.status(400).json({ ok: false, error: 'Invalid works payload' });
+        return;
+      }
+
+      const sanitized: Record<string, ServerCustomWorkRecord> = {};
+      for (const [key, val] of Object.entries(incomingRaw as Record<string, unknown>)) {
+        const rec = sanitizeServerCustomWork(key, val);
+        if (rec) sanitized[rec.workId] = rec;
+        if (Object.keys(sanitized).length >= 120) break;
+      }
+
+      const existing = readCustomWorksFromDisk();
+      if (Object.keys(sanitized).length === 0 && Object.keys(existing).length > 0 && !allowEmpty) {
+        res.json({ ok: true, works: existing, preserved: true });
+        return;
+      }
+
+      writeCustomWorksToDisk(sanitized);
+      res.json({ ok: true, works: sanitized });
+    } catch (err) {
+      console.error('Failed to mirror custom works to disk:', err);
+      res.status(500).json({ ok: false, error: 'Failed to persist custom works mirror' });
+    }
+  });
+
+  interface ServerSiteSettings {
+    wallpaperBrightness: number;
+    wallpaperUrl: string;
+    wallpaperClarityBoost: boolean;
+    updatedAt: string | null;
+  }
+
+  interface ServerWallpaperAssetMeta {
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    updatedAt: string;
+  }
+
+  const clampServerBrightness = (val: unknown): number => {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 100;
+    return Math.min(100, Math.max(20, Math.round(n)));
+  };
+
+  const sanitizeServerWallpaperUrl = (val: unknown): string => {
+    if (typeof val !== 'string') return '';
+    const trimmed = val.trim();
+    if (!trimmed || trimmed.length > 4096) return '';
+    if (trimmed.startsWith('/api/site-settings/wallpaper-asset')) return trimmed;
+    if (trimmed.startsWith('/')) return trimmed;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return trimmed;
+    } catch {
+      return '';
+    }
+    return '';
+  };
+
+  const readSiteSettingsFromDisk = (): ServerSiteSettings => {
+    const parseFile = (filePath: string): ServerSiteSettings | null => {
+      if (!fs.existsSync(filePath)) return null;
+      const raw = fs.readFileSync(filePath, 'utf8').trim();
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as {
+        wallpaperBrightness?: unknown;
+        wallpaperUrl?: unknown;
+        wallpaperClarityBoost?: unknown;
+        updatedAt?: unknown;
+      };
+      if (typeof parsed?.wallpaperBrightness !== 'number') return null;
+      return {
+        wallpaperBrightness: clampServerBrightness(parsed.wallpaperBrightness),
+        wallpaperUrl: sanitizeServerWallpaperUrl(parsed.wallpaperUrl),
+        wallpaperClarityBoost: parsed.wallpaperClarityBoost === true,
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+      };
+    };
+    try {
+      return parseFile(SITE_SETTINGS_FILE_PATH) || parseFile(SITE_SETTINGS_BACKUP_PATH) || {
+        wallpaperBrightness: 100,
+        wallpaperUrl: '',
+        wallpaperClarityBoost: false,
+        updatedAt: null,
+      };
+    } catch {
+      try {
+        return parseFile(SITE_SETTINGS_BACKUP_PATH) || {
+          wallpaperBrightness: 100,
+          wallpaperUrl: '',
+          wallpaperClarityBoost: false,
+          updatedAt: null,
+        };
+      } catch {
+        return {
+          wallpaperBrightness: 100,
+          wallpaperUrl: '',
+          wallpaperClarityBoost: false,
+          updatedAt: null,
+        };
+      }
+    }
+  };
+
+  const writeSiteSettingsToDisk = (settings: ServerSiteSettings): void => {
+    const dir = path.dirname(SITE_SETTINGS_FILE_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const formatted = `${JSON.stringify(settings, null, 2)}\n`;
+    const tmpMain = `${SITE_SETTINGS_FILE_PATH}.tmp`;
+    fs.writeFileSync(tmpMain, formatted, 'utf8');
+    fs.renameSync(tmpMain, SITE_SETTINGS_FILE_PATH);
+    const tmpBak = `${SITE_SETTINGS_BACKUP_PATH}.tmp`;
+    fs.writeFileSync(tmpBak, formatted, 'utf8');
+    fs.renameSync(tmpBak, SITE_SETTINGS_BACKUP_PATH);
+  };
+
+  const MIME_TO_EXT: Record<string, string> = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/jpg': 'jpg',
+    'image/webp': 'webp',
+    'image/avif': 'avif',
+    'image/gif': 'gif',
+  };
+
+  const removeStoredWallpaperAsset = (): void => {
+    try {
+      if (fs.existsSync(ADMIN_WALLPAPER_META_FILE)) {
+        const meta = JSON.parse(fs.readFileSync(ADMIN_WALLPAPER_META_FILE, 'utf8')) as Partial<ServerWallpaperAssetMeta>;
+        if (meta?.fileName && !meta.fileName.includes('/') && !meta.fileName.includes('\\')) {
+          const oldPath = path.resolve(ADMIN_WALLPAPER_ASSET_DIR, meta.fileName);
+          if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+        }
+        fs.unlinkSync(ADMIN_WALLPAPER_META_FILE);
+      }
+    } catch {
+      // Ignore asset cleanup errors
+    }
+  };
+
+  // Serve Admin uploaded wallpaper file verbatim at full original quality & MIME type
+  app.get('/api/site-settings/wallpaper-asset', (_req, res) => {
+    try {
+      if (!fs.existsSync(ADMIN_WALLPAPER_META_FILE)) {
+        res.status(404).end();
+        return;
+      }
+      const meta = JSON.parse(fs.readFileSync(ADMIN_WALLPAPER_META_FILE, 'utf8')) as ServerWallpaperAssetMeta;
+      if (!meta?.fileName || meta.fileName.includes('/') || meta.fileName.includes('\\')) {
+        res.status(404).end();
+        return;
+      }
+      const filePath = path.resolve(ADMIN_WALLPAPER_ASSET_DIR, meta.fileName);
+      if (!fs.existsSync(filePath)) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', meta.mimeType || 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.sendFile(filePath);
+    } catch {
+      res.status(404).end();
+    }
+  });
+
+  // Global appearance settings read endpoint (reduces Firestore reads across desktop/mobile)
+  app.get('/api/site-settings', (_req, res) => {
+    res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=120');
+    const settings = readSiteSettingsFromDisk();
+    res.json({ ok: true, ...settings });
+  });
+
+  // Admin-only endpoint to persist global wallpaper brightness for all visitors
+  app.post('/api/site-settings/brightness', async (req, res) => {
+    try {
+      const admin = await verifyFirebaseAdminBearerToken(req);
+      if (!admin) {
+        res.status(403).json({ ok: false, error: 'Admin verification required' });
+        return;
+      }
+      const existing = readSiteSettingsFromDisk();
+      const nextBrightness = clampServerBrightness(req.body?.wallpaperBrightness);
+      const nextSettings: ServerSiteSettings = {
+        ...existing,
+        wallpaperBrightness: nextBrightness,
+        updatedAt: new Date().toISOString(),
+      };
+      writeSiteSettingsToDisk(nextSettings);
+      res.json({ ok: true, ...nextSettings });
+    } catch (err) {
+      console.error('Failed to persist site brightness setting:', err);
+      res.status(500).json({ ok: false, error: 'Failed to persist wallpaper brightness' });
+    }
+  });
+
+  // Admin-only endpoint to persist global high-res wallpaper (lossless file or direct URL) & clarity boost
+  app.post('/api/site-settings/wallpaper', async (req, res) => {
+    try {
+      const admin = await verifyFirebaseAdminBearerToken(req);
+      if (!admin) {
+        res.status(403).json({ ok: false, error: 'Admin verification required' });
+        return;
+      }
+      const existing = readSiteSettingsFromDisk();
+      const mode = String(req.body?.mode || '').trim();
+      const clarityBoost =
+        typeof req.body?.clarityBoost === 'boolean'
+          ? req.body.clarityBoost
+          : existing.wallpaperClarityBoost;
+
+      let nextWallpaperUrl = existing.wallpaperUrl;
+      const nowIso = new Date().toISOString();
+
+      if (mode === 'reset') {
+        removeStoredWallpaperAsset();
+        nextWallpaperUrl = '';
+      } else if (mode === 'url') {
+        const cleanUrl = sanitizeServerWallpaperUrl(req.body?.wallpaperUrl);
+        if (!cleanUrl) {
+          res.status(400).json({ ok: false, error: 'Invalid wallpaper image URL' });
+          return;
+        }
+        if (!cleanUrl.startsWith('/api/site-settings/wallpaper-asset')) {
+          removeStoredWallpaperAsset();
+        }
+        nextWallpaperUrl = cleanUrl;
+      } else if (mode === 'upload') {
+        const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+        const match = dataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp|avif|gif));base64,([A-Za-z0-9+/=]+)$/i);
+        if (!match) {
+          res.status(400).json({ ok: false, error: 'Invalid lossless image data payload' });
+          return;
+        }
+        const mimeType = match[1].toLowerCase();
+        const ext = MIME_TO_EXT[mimeType] || 'png';
+        const buffer = Buffer.from(match[2], 'base64');
+        if (buffer.length === 0 || buffer.length > 12 * 1024 * 1024) {
+          res.status(400).json({ ok: false, error: 'Wallpaper file exceeds 12MB server upload limit' });
+          return;
+        }
+        removeStoredWallpaperAsset();
+        const fileName = `admin-wallpaper.${ext}`;
+        const assetPath = path.resolve(ADMIN_WALLPAPER_ASSET_DIR, fileName);
+        const tmpAsset = `${assetPath}.tmp`;
+        fs.writeFileSync(tmpAsset, buffer);
+        fs.renameSync(tmpAsset, assetPath);
+
+        const meta: ServerWallpaperAssetMeta = {
+          fileName,
+          mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+          sizeBytes: buffer.length,
+          updatedAt: nowIso,
+        };
+        const tmpMeta = `${ADMIN_WALLPAPER_META_FILE}.tmp`;
+        fs.writeFileSync(tmpMeta, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+        fs.renameSync(tmpMeta, ADMIN_WALLPAPER_META_FILE);
+
+        nextWallpaperUrl = `/api/site-settings/wallpaper-asset?v=${Date.now()}`;
+      } else if (mode !== 'clarity-only') {
+        res.status(400).json({ ok: false, error: 'Unsupported wallpaper update mode' });
+        return;
+      }
+
+      const nextSettings: ServerSiteSettings = {
+        wallpaperBrightness: existing.wallpaperBrightness,
+        wallpaperUrl: nextWallpaperUrl,
+        wallpaperClarityBoost: clarityBoost,
+        updatedAt: nowIso,
+      };
+      writeSiteSettingsToDisk(nextSettings);
+      res.json({ ok: true, ...nextSettings });
+    } catch (err) {
+      console.error('Failed to persist global wallpaper:', err);
+      res.status(500).json({ ok: false, error: 'Failed to persist global wallpaper' });
+    }
   });
 
   // Same-origin HTTP Range streaming proxy for Google Drive videos (bypasses CORP: same-site & attachment headers)
@@ -1050,27 +1627,54 @@ async function startServer(): Promise<void> {
     }
   });
 
+  const TMDB_GENRE_AR_MAP: Record<number, string> = {
+    28: 'أكشن',
+    12: 'مغامرات',
+    16: 'أنيميشن',
+    35: 'كوميديا',
+    80: 'جريمة',
+    99: 'وثائقي',
+    18: 'دراما',
+    10751: 'عائلي',
+    14: 'فانتازيا',
+    36: 'تاريخي',
+    27: 'رعب',
+    10402: 'موسيقى',
+    9648: 'غموض',
+    10749: 'رومانسي',
+    878: 'خيال علمي',
+    10770: 'تلفزيوني',
+    53: 'إثارة',
+    10752: 'حرب',
+    37: 'غربي',
+    10759: 'أكشن ومغامرة',
+    10762: 'أطفال',
+    10765: 'خيال علمي وفانتازيا',
+    10768: 'حرب وسياسة',
+  };
+
   // Search TMDB for TV Series / Anime / Movies (Arabic with English fallback)
   app.get('/api/tmdb/search', async (req, res) => {
+    const rawQuery = String(req.query.query || '').trim();
+    const searchType =
+      req.query.type === 'movie' || req.query.type === 'tv' ? req.query.type : 'multi';
+    const cleaned = cleanTitleForTmdbSearch(rawQuery) || rawQuery;
+    const cacheKey = `${searchType}:${cleaned.toLowerCase()}`;
+    const cached = cleaned ? tmdbSearchCache.get(cacheKey) : undefined;
+
     try {
       if (!getTmdbApiKey()) {
         res.json({ ok: true, configured: false, results: [] });
         return;
       }
 
-      const rawQuery = String(req.query.query || '').trim();
-      const searchType =
-        req.query.type === 'movie' || req.query.type === 'tv' ? req.query.type : 'multi';
-      const cleaned = cleanTitleForTmdbSearch(rawQuery) || rawQuery;
       if (!cleaned) {
         res.json({ ok: true, configured: true, results: [] });
         return;
       }
 
-      const cacheKey = `${searchType}:${cleaned.toLowerCase()}`;
-      const cached = tmdbSearchCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
-        res.json({ ok: true, configured: true, results: cached.results });
+        res.json({ ok: true, configured: true, cached: true, results: cached.results });
         return;
       }
 
@@ -1104,7 +1708,9 @@ async function startServer(): Promise<void> {
         enMap.set(`${mType}:${item.id}`, item);
       }
 
-      const mergedList = (arRes?.results?.length ? arRes.results : enRes?.results || [])
+      const rawCombined = arRes?.results?.length ? arRes.results : enRes?.results || [];
+      const seenResultIds = new Set<string>();
+      const mergedList = rawCombined
         .map((item) => {
           const mType =
             searchType === 'multi'
@@ -1113,11 +1719,15 @@ async function startServer(): Promise<void> {
           if (mType !== 'tv' && mType !== 'movie') return null;
           const id = Number(item.id);
           if (!id) return null;
-          const enItem = enMap.get(`${mType}:${id}`);
+          const dedupeKey = `${mType}:${id}`;
+          if (seenResultIds.has(dedupeKey)) return null;
+          seenResultIds.add(dedupeKey);
 
+          const enItem = enMap.get(dedupeKey);
           const title = String(
             item.name || item.title || enItem?.name || enItem?.title || ''
           ).trim();
+          if (!title) return null;
           const originalTitle = String(
             item.original_name ||
               item.original_title ||
@@ -1128,6 +1738,27 @@ async function startServer(): Promise<void> {
           const overview = String(item.overview || enItem?.overview || '').trim();
           const posterPath = (item.poster_path || enItem?.poster_path) as string | undefined;
           const backdropPath = (item.backdrop_path || enItem?.backdrop_path) as string | undefined;
+          const posterUrl = tmdbImageUrl(posterPath, 'w500');
+          const backdropUrl = tmdbImageUrl(backdropPath, 'w1280');
+          if (!posterUrl && !backdropUrl) return null;
+
+          const rawGenreIds = Array.isArray(item.genre_ids)
+            ? (item.genre_ids as number[])
+            : Array.isArray(enItem?.genre_ids)
+            ? (enItem?.genre_ids as number[])
+            : [];
+          const genreIds = rawGenreIds
+            .map((gid) => Number(gid))
+            .filter((n) => Number.isFinite(n));
+          const genres = genreIds
+            .map((gid) => TMDB_GENRE_AR_MAP[gid])
+            .filter((g): g is string => Boolean(g))
+            .slice(0, 4);
+          const originalLanguage = String(
+            item.original_language || enItem?.original_language || ''
+          )
+            .trim()
+            .toLowerCase();
 
           return {
             tmdbId: id,
@@ -1135,8 +1766,8 @@ async function startServer(): Promise<void> {
             title,
             originalTitle,
             overview,
-            posterUrl: tmdbImageUrl(posterPath, 'w500'),
-            backdropUrl: tmdbImageUrl(backdropPath, 'w1280'),
+            posterUrl: posterUrl || backdropUrl,
+            backdropUrl: backdropUrl || posterUrl,
             releaseDate: String(
               item.first_air_date ||
                 item.release_date ||
@@ -1145,73 +1776,179 @@ async function startServer(): Promise<void> {
                 ''
             ),
             voteAverage: Number(Number(item.vote_average || enItem?.vote_average || 0).toFixed(1)),
+            genreIds,
+            genres,
+            originalLanguage,
           };
         })
         .filter((x): x is NonNullable<typeof x> => Boolean(x))
-        .slice(0, 12);
+        .slice(0, 18);
+
+      if (mergedList.length === 0 && cached) {
+        res.json({ ok: true, configured: true, cached: true, stale: true, results: cached.results });
+        return;
+      }
 
       if (tmdbSearchCache.size > 200) tmdbSearchCache.clear();
-      tmdbSearchCache.set(cacheKey, {
-        expiresAt: Date.now() + 60 * 60 * 1000,
-        results: mergedList,
-      });
+      if (mergedList.length > 0) {
+        tmdbSearchCache.set(cacheKey, {
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          results: mergedList,
+        });
+      }
 
       res.json({ ok: true, configured: true, results: mergedList });
     } catch (err) {
       console.error('TMDB search error:', err);
+      if (cached) {
+        res.json({ ok: true, configured: true, cached: true, stale: true, results: cached.results });
+        return;
+      }
       res.status(502).json({ ok: false, error: 'TMDB search failed' });
     }
   });
 
-  // Discover / Browse / Multi-Source Search across TMDB + AniList + Kitsu + OMDb for Bulk Grabbing
-  const TMDB_GENRE_AR_MAP: Record<number, string> = {
-    28: 'أكشن',
-    12: 'مغامرات',
-    16: 'أنيميشن',
-    35: 'كوميديا',
-    80: 'جريمة',
-    99: 'وثائقي',
-    18: 'دراما',
-    10751: 'عائلي',
-    14: 'فانتازيا',
-    36: 'تاريخي',
-    27: 'رعب',
-    10402: 'موسيقى',
-    9648: 'غموض',
-    10749: 'رومانسي',
-    878: 'خيال علمي',
-    10770: 'تلفزيوني',
-    53: 'إثارة',
-    10752: 'حرب',
-    37: 'غربي',
-    10759: 'أكشن ومغامرة',
-    10762: 'أطفال',
-    10765: 'خيال علمي وفانتازيا',
-    10768: 'حرب وسياسة',
-  };
+  // Trending across TV & Movies from TMDB with deduplication and caching
+  let trendingCacheEntry: { expiresAt: number; items: any[] } | null = null;
 
-  const tmdbDiscoverCache = new Map<
-    string,
-    { expiresAt: number; payload: Record<string, unknown> }
-  >();
-  const TMDB_DISCOVER_CACHE_TTL_MS = 10 * 60 * 1000;
+  app.get('/api/tmdb/trending', async (_req, res) => {
+    if (trendingCacheEntry && trendingCacheEntry.expiresAt > Date.now()) {
+      res.json({ ok: true, configured: Boolean(getTmdbApiKey()), cached: true, items: trendingCacheEntry.items });
+      return;
+    }
+
+    try {
+      if (!getTmdbApiKey()) {
+        res.json({ ok: true, configured: false, items: [] });
+        return;
+      }
+
+      const [arTv, enTv, arMovie, enMovie] = await Promise.all([
+        fetchTmdbJson<{ results?: Record<string, unknown>[] }>('/trending/tv/day', { language: 'ar' }),
+        fetchTmdbJson<{ results?: Record<string, unknown>[] }>('/trending/tv/day', { language: 'en-US' }),
+        fetchTmdbJson<{ results?: Record<string, unknown>[] }>('/trending/movie/day', { language: 'ar' }),
+        fetchTmdbJson<{ results?: Record<string, unknown>[] }>('/trending/movie/day', { language: 'en-US' }),
+      ]);
+
+      const enMap = new Map<string, Record<string, unknown>>();
+      for (const it of [...(enTv?.results || []), ...(enMovie?.results || [])]) {
+        const mType = String(it.media_type || (it.first_air_date ? 'tv' : 'movie'));
+        enMap.set(`${mType}:${it.id}`, it);
+      }
+
+      const rawCombined: Record<string, unknown>[] = [
+        ...(arTv?.results || []).map(x => ({ ...x, media_type: 'tv' })),
+        ...(enTv?.results || []).map(x => ({ ...x, media_type: 'tv' })),
+        ...(arMovie?.results || []).map(x => ({ ...x, media_type: 'movie' })),
+        ...(enMovie?.results || []).map(x => ({ ...x, media_type: 'movie' })),
+      ];
+
+      const seen = new Set<string>();
+      const mappedItems = [];
+      for (const item of rawCombined) {
+        const mType = String(item.media_type || 'tv');
+        const id = Number(item.id);
+        if (!id) continue;
+        const key = `${mType}:${id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        const enItem = enMap.get(key);
+        const posterPath = (item.poster_path || enItem?.poster_path) as string | undefined;
+        const backdropPath = (item.backdrop_path || enItem?.backdrop_path) as string | undefined;
+        const posterUrl = tmdbImageUrl(posterPath, 'w500');
+        const backdropUrl = tmdbImageUrl(backdropPath, 'w1280');
+        if (!posterUrl && !backdropUrl) continue;
+
+        const title = String(item.title || item.name || enItem?.title || enItem?.name || '').trim();
+        if (!title) continue;
+        const originalTitle = String(item.original_title || item.original_name || enItem?.title || enItem?.name || title).trim();
+        const overview = String(item.overview || enItem?.overview || '').trim();
+        const genreIds = (Array.isArray(item.genre_ids) ? item.genre_ids : Array.isArray(enItem?.genre_ids) ? enItem.genre_ids : []).map((gid: unknown) => Number(gid)).filter((n: number) => Number.isFinite(n));
+        const genres = genreIds.map((gid: number) => TMDB_GENRE_AR_MAP[gid]).filter(Boolean).slice(0, 4);
+
+        mappedItems.push({
+          externalId: `tmdb-${mType}-${id}`,
+          tmdbId: id,
+          mediaType: mType as 'tv' | 'movie',
+          source: 'tmdb' as const,
+          title,
+          originalTitle,
+          overview,
+          posterUrl: posterUrl || backdropUrl,
+          backdropUrl: backdropUrl || posterUrl,
+          releaseDate: String(item.release_date || item.first_air_date || enItem?.release_date || enItem?.first_air_date || ''),
+          voteAverage: Number(Number(item.vote_average || enItem?.vote_average || 0).toFixed(1)),
+          genres,
+          genreIds,
+          originalLanguage: String(item.original_language || enItem?.original_language || '').trim().toLowerCase(),
+        });
+      }
+
+      const items = mappedItems.slice(0, 24);
+      trendingCacheEntry = {
+        expiresAt: Date.now() + 30 * 60 * 1000,
+        items,
+      };
+
+      res.json({ ok: true, configured: true, items });
+    } catch (err) {
+      console.error('TMDB trending error:', err);
+      if (trendingCacheEntry) {
+        res.json({ ok: true, configured: true, cached: true, stale: true, items: trendingCacheEntry.items });
+        return;
+      }
+      res.status(502).json({ ok: false, error: 'Failed to fetch trending items' });
+    }
+  });
+
+  // Discover / Browse / Multi-Source Search across TMDB + AniList + Kitsu + OMDb for Bulk Grabbing
 
   app.get('/api/tmdb/discover', async (req, res) => {
+    hydrateTmdbDiscoverCacheFromDisk();
     const category = String(req.query.category || 'movie').trim();
     const feed = String(req.query.feed || 'popular').trim();
     const rawQuery = String(req.query.query || '').trim();
-    const page = Math.min(20, Math.max(1, Number(req.query.page) || 1));
-    const cacheKey = `${category}|${feed}|${rawQuery.toLowerCase()}|${page}`;
+    const withGenresParam = String(req.query.with_genres || '').trim();
+    const startPage = Math.min(500, Math.max(1, Number(req.query.page) || 1));
+    const defaultPagesCount = rawQuery ? 2 : 6;
+    const requestedPages = Number(req.query.pages);
+    const pagesCount = Math.min(
+      10,
+      Math.max(1, Number.isFinite(requestedPages) && requestedPages > 0 ? Math.floor(requestedPages) : defaultPagesCount)
+    );
+    const cacheKey = `${category}|${feed}|${withGenresParam}|${rawQuery.toLowerCase()}|p${startPage}x${pagesCount}`;
     const cachedEntry = tmdbDiscoverCache.get(cacheKey);
     if (cachedEntry && cachedEntry.expiresAt > Date.now()) {
       res.json({ ...cachedEntry.payload, cached: true });
       return;
     }
 
+    const getStaleFallback = (): TmdbDiscoverCacheEntry | undefined => {
+      if (cachedEntry) return cachedEntry;
+      if (!rawQuery && startPage === 1) {
+        return (
+          tmdbDiscoverCache.get(`${category}|${feed}|${withGenresParam}||p1x${pagesCount}`) ||
+          tmdbDiscoverCache.get(`${category}|popular|||p1x6`) ||
+          tmdbDiscoverCache.get(`${category}|trending|||p1x6`) ||
+          tmdbDiscoverCache.get(`${category}|popular|||1`) ||
+          tmdbDiscoverCache.get(`${category}|trending|||1`)
+        );
+      }
+      return undefined;
+    };
+
     try {
       const tmdbConfigured = Boolean(getTmdbApiKey());
       const omdbKey = getOmdbApiKey();
-      const isMovieCat = category === 'movie';
+      const isMovieCat =
+        category === 'movie' ||
+        category === 'animation_movies' ||
+        req.query.mediaType === 'movie';
+      const isAnimationMoviesCat =
+        category === 'animation_movies' ||
+        (category === 'movie' &&
+          (feed === 'animation' || withGenresParam.split(',').includes('16')));
       const targetMediaType: 'movie' | 'tv' = isMovieCat ? 'movie' : 'tv';
 
       interface DiscoverWorkItem {
@@ -1241,11 +1978,19 @@ async function startServer(): Promise<void> {
         const lang = originalLanguage.toLowerCase();
         const isAnimation = genreIds.includes(16);
         const isJapaneseAnime = isAnimation && lang === 'ja';
+        if (isAnimationMoviesCat) {
+          return isAnimation;
+        }
+        if (targetCat === 'movie') {
+          // Strict separation: Regular movies exclude genre 16 (animation)
+          return !isAnimation;
+        }
         if (targetCat === 'tv') {
           return !isJapaneseAnime;
         }
         if (targetCat === 'anime') {
-          return isJapaneseAnime;
+          // Accepts animation series (16); Japanese anime is prioritized when ordering
+          return feed === 'japanese_only' ? isJapaneseAnime : isAnimation;
         }
         if (targetCat === 'dubbed') {
           return isAnimation && lang !== 'ja';
@@ -1324,95 +2069,256 @@ async function startServer(): Promise<void> {
           .filter((x): x is NonNullable<typeof x> => Boolean(x));
       };
 
-      const fetchTmdbDiscover = async (): Promise<{ items: DiscoverWorkItem[]; totalPages: number }> => {
-        if (!tmdbConfigured) return { items: [], totalPages: 1 };
-
-        let endpoint = '';
-        const extraParams: Record<string, string> = {
-          page: String(page),
-          include_adult: 'false',
-        };
-
-        if (rawQuery) {
-          // If IMDb ID lookup (e.g. tt3896198), resolve strictly for the selected section
-          if (/^tt\d{5,}$/i.test(rawQuery)) {
-            const findRes = await fetchTmdbJson<{
-              movie_results?: Record<string, unknown>[];
-              tv_results?: Record<string, unknown>[];
-            }>(`/find/${encodeURIComponent(rawQuery)}`, {
-              external_source: 'imdb_id',
-              language: 'ar',
-            });
-            const rawMatches = isMovieCat
-              ? mapTmdbItems(findRes?.movie_results || [], [], 'movie')
-              : mapTmdbItems(findRes?.tv_results || [], [], 'tv');
-            const filteredMatches = rawMatches.filter((it) =>
-              matchesStrictCategory(category, it.originalLanguage || '', it.genreIds || [])
-            );
-            return { items: filteredMatches, totalPages: 1 };
-          }
-          endpoint = isMovieCat ? '/search/movie' : '/search/tv';
-          extraParams.query = cleanTitleForTmdbSearch(rawQuery) || rawQuery;
-        } else if (category === 'anime') {
-          // Anime section strictly uses /discover/tv with genre 16 + original language ja
-          endpoint = '/discover/tv';
-          extraParams.with_genres = '16';
-          extraParams.with_original_language = 'ja';
-          if (feed === 'top_rated') {
-            extraParams.sort_by = 'vote_average.desc';
-            extraParams['vote_count.gte'] = '120';
-          } else if (feed === 'upcoming') {
-            extraParams.sort_by = 'first_air_date.desc';
-            extraParams['vote_count.gte'] = '10';
-          } else {
-            extraParams.sort_by = 'popularity.desc';
-          }
-        } else if (category === 'dubbed') {
-          // Animation & Cartoon section strictly uses /discover/tv with genre 16 excluding ja
-          endpoint = '/discover/tv';
-          extraParams.with_genres = '16';
-          if (feed === 'top_rated') {
-            extraParams.sort_by = 'vote_average.desc';
-            extraParams['vote_count.gte'] = '120';
-          } else if (feed === 'upcoming') {
-            extraParams.sort_by = 'first_air_date.desc';
-            extraParams['vote_count.gte'] = '10';
-          } else {
-            extraParams.sort_by = 'popularity.desc';
-          }
-        } else if (category === 'movie' && feed === 'animation') {
-          endpoint = '/discover/movie';
-          extraParams.with_genres = '16';
-          extraParams.sort_by = 'popularity.desc';
-        } else if (feed === 'trending') {
-          endpoint = isMovieCat ? '/trending/movie/week' : '/trending/tv/week';
-        } else if (feed === 'top_rated') {
-          endpoint = isMovieCat ? '/movie/top_rated' : '/tv/top_rated';
-        } else if (feed === 'upcoming') {
-          endpoint = isMovieCat ? '/movie/upcoming' : '/tv/on_the_air';
-        } else {
-          endpoint = isMovieCat ? '/movie/popular' : '/tv/popular';
-        }
-
+      const fetchSingleTmdbPage = async (
+        endpoint: string,
+        params: Record<string, string>
+      ): Promise<{ items: DiscoverWorkItem[]; totalPages: number }> => {
         const [arRes, enRes] = await Promise.all([
           fetchTmdbJson<{ results?: Record<string, unknown>[]; total_pages?: number }>(endpoint, {
-            ...extraParams,
+            ...params,
             language: 'ar',
           }),
           fetchTmdbJson<{ results?: Record<string, unknown>[]; total_pages?: number }>(endpoint, {
-            ...extraParams,
+            ...params,
             language: 'en-US',
           }),
         ]);
-
         const arList = arRes?.results?.length ? arRes.results : enRes?.results || [];
         const enList = enRes?.results || [];
         const mapped = mapTmdbItems(arList, enList, targetMediaType);
-        const items = mapped.filter((it) =>
+        const filtered = mapped.filter((it) =>
           matchesStrictCategory(category, it.originalLanguage || '', it.genreIds || [])
         );
-        const totalPages = Math.min(20, Number(arRes?.total_pages || enRes?.total_pages || 1));
-        return { items, totalPages };
+        const totalPages = Math.max(
+          1,
+          Math.min(500, Number(arRes?.total_pages || enRes?.total_pages || 1))
+        );
+        return { items: filtered, totalPages };
+      };
+
+      const runWithConcurrency = async <T>(
+        tasks: Array<() => Promise<T>>,
+        concurrency: number
+      ): Promise<T[]> => {
+        const results: T[] = new Array(tasks.length);
+        let cursor = 0;
+        const worker = async () => {
+          while (cursor < tasks.length) {
+            const idx = cursor++;
+            results[idx] = await tasks[idx]();
+          }
+        };
+        const workers = Array.from({ length: Math.min(concurrency, tasks.length) }, () => worker());
+        await Promise.all(workers);
+        return results;
+      };
+
+      const fetchTmdbDiscover = async (): Promise<{ items: DiscoverWorkItem[]; totalPages: number }> => {
+        if (!tmdbConfigured) return { items: [], totalPages: 1 };
+
+        // Direct IMDb ID lookup (single focused request)
+        if (rawQuery && /^tt\d{5,}$/i.test(rawQuery)) {
+          const findRes = await fetchTmdbJson<{
+            movie_results?: Record<string, unknown>[];
+            tv_results?: Record<string, unknown>[];
+          }>(`/find/${encodeURIComponent(rawQuery)}`, {
+            external_source: 'imdb_id',
+            language: 'ar',
+          });
+          const rawMatches = isMovieCat
+            ? mapTmdbItems(findRes?.movie_results || [], [], 'movie')
+            : mapTmdbItems(findRes?.tv_results || [], [], 'tv');
+          const filteredMatches = rawMatches.filter((it) =>
+            matchesStrictCategory(category, it.originalLanguage || '', it.genreIds || [])
+          );
+          return { items: filteredMatches, totalPages: 1 };
+        }
+
+        const pageRequests: Array<{ endpoint: string; params: Record<string, string>; priority: number }> = [];
+
+        for (let offset = 0; offset < pagesCount; offset++) {
+          const p = startPage + offset;
+          const baseParams: Record<string, string> = {
+            page: String(p),
+            include_adult: 'false',
+          };
+
+          if (rawQuery) {
+            pageRequests.push({
+              endpoint: isMovieCat ? '/search/movie' : '/search/tv',
+              params: {
+                ...baseParams,
+                query: cleanTitleForTmdbSearch(rawQuery) || rawQuery,
+              },
+              priority: offset,
+            });
+          } else if (category === 'anime') {
+            // Primary stream: Japanese anime with_genres=16 + ja
+            const jaParams: Record<string, string> = {
+              ...baseParams,
+              with_genres: '16',
+              with_original_language: 'ja',
+              sort_by:
+                feed === 'top_rated'
+                  ? 'vote_average.desc'
+                  : feed === 'upcoming'
+                  ? 'first_air_date.desc'
+                  : 'popularity.desc',
+            };
+            if (feed === 'top_rated') jaParams['vote_count.gte'] = '120';
+            else if (feed === 'upcoming') jaParams['vote_count.gte'] = '10';
+
+            pageRequests.push({
+              endpoint: '/discover/tv',
+              params: jaParams,
+              priority: offset,
+            });
+
+            // Complement on first 2 batch pages when not locked to japanese_only (all_animation / broad filter)
+            if (feed !== 'japanese_only' && offset < 2) {
+              const broadAnimParams: Record<string, string> = {
+                ...baseParams,
+                with_genres: '16',
+                sort_by: feed === 'top_rated' ? 'vote_average.desc' : 'popularity.desc',
+              };
+              if (feed === 'top_rated') broadAnimParams['vote_count.gte'] = '120';
+              pageRequests.push({
+                endpoint: '/discover/tv',
+                params: broadAnimParams,
+                priority: 100 + offset,
+              });
+            }
+          } else if (category === 'dubbed') {
+            const dubbedParams: Record<string, string> = {
+              ...baseParams,
+              with_genres: '16',
+              sort_by:
+                feed === 'top_rated'
+                  ? 'vote_average.desc'
+                  : feed === 'upcoming'
+                  ? 'first_air_date.desc'
+                  : 'popularity.desc',
+            };
+            if (feed === 'top_rated') dubbedParams['vote_count.gte'] = '120';
+            else if (feed === 'upcoming') dubbedParams['vote_count.gte'] = '10';
+            pageRequests.push({
+              endpoint: '/discover/tv',
+              params: dubbedParams,
+              priority: offset,
+            });
+          } else if (isAnimationMoviesCat) {
+            // Animation Movies: strictly /discover/movie with_genres=16
+            const animMovieParams: Record<string, string> = {
+              ...baseParams,
+              with_genres: '16',
+              sort_by:
+                feed === 'top_rated'
+                  ? 'vote_average.desc'
+                  : feed === 'upcoming' || feed === 'latest'
+                  ? 'primary_release_date.desc'
+                  : 'popularity.desc',
+            };
+            if (feed === 'top_rated') animMovieParams['vote_count.gte'] = '120';
+            else if (feed === 'upcoming' || feed === 'latest') animMovieParams['vote_count.gte'] = '15';
+            else if (feed === 'trending') animMovieParams['vote_count.gte'] = '40';
+            pageRequests.push({
+              endpoint: '/discover/movie',
+              params: animMovieParams,
+              priority: offset,
+            });
+          } else if (isMovieCat) {
+            // Regular Movies: strictly separated from genre 16 via without_genres=16 + /movie/* routes
+            if (feed === 'trending') {
+              pageRequests.push({ endpoint: '/trending/movie/week', params: baseParams, priority: offset });
+            } else if (feed === 'top_rated') {
+              pageRequests.push({ endpoint: '/movie/top_rated', params: baseParams, priority: offset });
+            } else if (feed === 'upcoming') {
+              pageRequests.push({ endpoint: '/movie/upcoming', params: baseParams, priority: offset });
+            } else {
+              pageRequests.push({
+                endpoint: '/discover/movie',
+                params: {
+                  ...baseParams,
+                  without_genres: '16',
+                  sort_by: 'popularity.desc',
+                  'vote_count.gte': '40',
+                },
+                priority: offset,
+              });
+              if (offset < 2) {
+                pageRequests.push({ endpoint: '/movie/popular', params: baseParams, priority: 100 + offset });
+              }
+            }
+          } else {
+            // TV Series: aggregates /tv/popular + /tv/top_rated + /discover/tv (without_genres=16)
+            if (feed === 'trending') {
+              pageRequests.push({ endpoint: '/trending/tv/week', params: baseParams, priority: offset });
+              if (offset < 2) {
+                pageRequests.push({
+                  endpoint: '/discover/tv',
+                  params: {
+                    ...baseParams,
+                    without_genres: '16',
+                    sort_by: 'popularity.desc',
+                    'vote_count.gte': '25',
+                  },
+                  priority: 100 + offset,
+                });
+              }
+            } else if (feed === 'top_rated') {
+              pageRequests.push({ endpoint: '/tv/top_rated', params: baseParams, priority: offset });
+              if (offset < 2) {
+                pageRequests.push({
+                  endpoint: '/discover/tv',
+                  params: {
+                    ...baseParams,
+                    without_genres: '16',
+                    sort_by: 'vote_average.desc',
+                    'vote_count.gte': '200',
+                  },
+                  priority: 100 + offset,
+                });
+              }
+            } else if (feed === 'upcoming') {
+              pageRequests.push({ endpoint: '/tv/on_the_air', params: baseParams, priority: offset });
+            } else {
+              // 'popular' or 'all': rich mix across /tv/popular, /discover/tv, and /tv/top_rated
+              pageRequests.push({ endpoint: '/tv/popular', params: baseParams, priority: offset });
+              if (offset < 3) {
+                pageRequests.push({
+                  endpoint: '/discover/tv',
+                  params: {
+                    ...baseParams,
+                    without_genres: '16',
+                    sort_by: 'popularity.desc',
+                    'vote_count.gte': '35',
+                  },
+                  priority: 100 + offset,
+                });
+              }
+              if (offset < 2) {
+                pageRequests.push({ endpoint: '/tv/top_rated', params: baseParams, priority: 200 + offset });
+              }
+            }
+          }
+        }
+
+        const settled = await runWithConcurrency(
+          pageRequests.map((reqSpec) => async () => ({
+            priority: reqSpec.priority,
+            ...(await fetchSingleTmdbPage(reqSpec.endpoint, reqSpec.params)),
+          })),
+          8
+        );
+
+        settled.sort((a, b) => a.priority - b.priority);
+        const aggregatedItems: DiscoverWorkItem[] = [];
+        let maxTotalPages = 1;
+        for (const chunk of settled) {
+          aggregatedItems.push(...chunk.items);
+          if (chunk.totalPages > maxTotalPages) maxTotalPages = chunk.totalPages;
+        }
+        return { items: aggregatedItems, totalPages: maxTotalPages };
       };
 
       const fetchAnilistDiscover = async (): Promise<DiscoverWorkItem[]> => {
@@ -1421,7 +2327,7 @@ async function startServer(): Promise<void> {
         try {
           const gqlQuery = rawQuery
             ? `query ($search: String, $page: Int, $formatIn: [MediaFormat]) {
-                Page(page: $page, perPage: 10) {
+                Page(page: $page, perPage: 20) {
                   media(search: $search, type: ANIME, format_in: $formatIn, isAdult: false, sort: [POPULARITY_DESC]) {
                     id title { romaji english native } description(asHtml: false)
                     coverImage { extraLarge large } bannerImage averageScore
@@ -1430,7 +2336,7 @@ async function startServer(): Promise<void> {
                 }
               }`
             : `query ($page: Int, $sort: [MediaSort], $formatIn: [MediaFormat]) {
-                Page(page: $page, perPage: 10) {
+                Page(page: $page, perPage: 20) {
                   media(type: ANIME, format_in: $formatIn, isAdult: false, sort: $sort) {
                     id title { romaji english native } description(asHtml: false)
                     coverImage { extraLarge large } bannerImage averageScore
@@ -1447,11 +2353,11 @@ async function startServer(): Promise<void> {
           const variables = rawQuery
             ? {
                 search: rawQuery,
-                page,
+                page: startPage,
                 formatIn: isMovieCat ? ['MOVIE'] : ['TV', 'ONA', 'OVA'],
               }
             : {
-                page,
+                page: startPage,
                 sort: sortKey,
                 formatIn: isMovieCat ? ['MOVIE'] : ['TV', 'ONA'],
               };
@@ -1491,6 +2397,7 @@ async function startServer(): Promise<void> {
                     ? Number((m.averageScore / 10).toFixed(1))
                     : 0,
                 genres: Array.isArray(m.genres) ? (m.genres as string[]).slice(0, 4) : ['أنمي'],
+                originalLanguage: 'ja',
                 episodesCount: typeof m.episodes === 'number' ? m.episodes : undefined,
               };
             })
@@ -1501,15 +2408,14 @@ async function startServer(): Promise<void> {
       };
 
       const fetchKitsuDiscover = async (): Promise<DiscoverWorkItem[]> => {
-        // Strictly restrict Kitsu (Japanese anime) to the anime section only
         if (category !== 'anime') return [];
         try {
-          const offset = (page - 1) * 8;
+          const offset = (startPage - 1) * 12;
           const kitsuUrl = rawQuery
-            ? `${KITSU_API_BASE}/anime?filter[text]=${encodeURIComponent(rawQuery)}&page[limit]=6`
+            ? `${KITSU_API_BASE}/anime?filter[text]=${encodeURIComponent(rawQuery)}&page[limit]=10`
             : `${KITSU_API_BASE}/anime?sort=${
                 feed === 'top_rated' ? '-averageRating' : '-userCount'
-              }&page[limit]=6&page[offset]=${offset}`;
+              }&page[limit]=10&page[offset]=${offset}`;
           const kRes = await fetch(kitsuUrl, {
             headers: { Accept: 'application/vnd.api+json' },
             signal: AbortSignal.timeout(4000),
@@ -1537,6 +2443,7 @@ async function startServer(): Promise<void> {
                 releaseDate: String(attrs.startDate || '').slice(0, 4),
                 voteAverage: rawRating > 0 ? Number((rawRating / 10).toFixed(1)) : 0,
                 genres: ['أنمي'],
+                originalLanguage: 'ja',
                 episodesCount: typeof attrs.episodeCount === 'number' ? attrs.episodeCount : undefined,
               };
             })
@@ -1600,22 +2507,39 @@ async function startServer(): Promise<void> {
         fetchOmdbDiscover(),
       ]);
 
-      // Merge & deduplicate by normalized originalTitle
+      // Merge & deduplicate strictly by TMDB ID first, then normalized title
+      const seenTmdbIds = new Set<string>();
       const seenKeys = new Set<string>();
       const merged: DiscoverWorkItem[] = [];
       for (const item of [...tmdbOut.items, ...alItems, ...ktItems, ...omdbItems]) {
+        if (item.tmdbId) {
+          const idKey = `tmdb:${item.mediaType}:${item.tmdbId}`;
+          if (seenTmdbIds.has(idKey)) continue;
+          seenTmdbIds.add(idKey);
+        }
         const key = `${item.mediaType}:${item.originalTitle.toLowerCase().replace(/[^a-z0-9\u0600-\u06ff]+/g, '')}`;
         if (!key || seenKeys.has(key)) continue;
         seenKeys.add(key);
         merged.push(item);
       }
 
-      // If upstream returned nothing temporarily, fall back to last cached entry for this key
-      if (merged.length === 0 && cachedEntry) {
-        res.json({ ...cachedEntry.payload, cached: true, stale: true });
+      // Prioritize Japanese anime items first when category === 'anime'
+      if (category === 'anime') {
+        merged.sort((a, b) => {
+          const aJa = a.originalLanguage === 'ja' ? 1 : 0;
+          const bJa = b.originalLanguage === 'ja' ? 1 : 0;
+          return bJa - aJa;
+        });
+      }
+
+      // If upstream returned nothing temporarily, fall back to stale cache entry (never wipe lists)
+      const staleFallback = getStaleFallback();
+      if (merged.length === 0 && staleFallback) {
+        res.json({ ...staleFallback.payload, cached: true, stale: true });
         return;
       }
 
+      const nextPage = startPage + pagesCount;
       const payload = {
         ok: true,
         configured: tmdbConfigured,
@@ -1625,23 +2549,31 @@ async function startServer(): Promise<void> {
           anilist: true,
           kitsu: true,
         },
-        page,
+        page: startPage,
+        pagesFetched: pagesCount,
+        nextPage,
         totalPages: tmdbOut.totalPages,
+        hasMore: nextPage <= tmdbOut.totalPages,
+        totalResults: merged.length,
         results: merged,
       };
 
       if (merged.length > 0) {
+        const now = Date.now();
         tmdbDiscoverCache.set(cacheKey, {
-          expiresAt: Date.now() + TMDB_DISCOVER_CACHE_TTL_MS,
+          expiresAt: now + TMDB_DISCOVER_CACHE_TTL_MS,
+          savedAt: now,
           payload,
         });
+        writeTmdbDiscoverCacheToDisk();
       }
 
       res.json(payload);
     } catch (err) {
       console.error('API discover error:', err);
-      if (cachedEntry) {
-        res.json({ ...cachedEntry.payload, cached: true, stale: true });
+      const staleFallback = getStaleFallback();
+      if (staleFallback) {
+        res.json({ ...staleFallback.payload, cached: true, stale: true });
         return;
       }
       res.status(502).json({ ok: false, error: 'Failed to discover works from APIs' });

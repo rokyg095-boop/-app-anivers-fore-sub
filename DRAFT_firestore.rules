@@ -53,6 +53,8 @@ service cloud.firestore {
           'accountLabel',
           'backupDriveLinks',
           'subtitles',
+          'infoHash',
+          'fileIndex',
           'isPublic',
           'updatedByUid',
           'createdAt',
@@ -76,6 +78,15 @@ service cloud.firestore {
           data.subtitles is list
           && data.subtitles.size() <= 10
           && (data.subtitles.size() == 0 || data.subtitles[0] is map)
+        ))
+        && (!('infoHash' in data) || (
+          data.infoHash is string
+          && (data.infoHash.size() == 0 || (data.infoHash.size() == 40 && data.infoHash.matches('^[a-fA-F0-9]{40}$')))
+        ))
+        && (!('fileIndex' in data) || data.fileIndex == null || (
+          data.fileIndex is int
+          && data.fileIndex >= 0
+          && data.fileIndex <= 5000
         ))
         && data.isPublic is bool
         && data.isPublic == true
@@ -132,7 +143,7 @@ service cloud.firestore {
         && data.category is string
         && data.category.size() >= 1
         && data.category.size() <= 20
-        && (data.category == 'anime' || data.category == 'movie' || data.category == 'dubbed')
+        && (data.category == 'anime' || data.category == 'movie' || data.category == 'dubbed' || data.category == 'tv')
         && data.title is string
         && data.title.size() >= 1
         && data.title.size() <= 200
@@ -215,6 +226,42 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Validation Blueprint: GlobalAppearance
+    function isValidGlobalAppearance(data, settingId) {
+      return data.keys().hasAll([
+          'settingId',
+          'wallpaperBrightness',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'settingId',
+          'wallpaperBrightness',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.settingId is string
+        && data.settingId.size() >= 1
+        && data.settingId.size() <= 64
+        && data.settingId == 'globalAppearance'
+        && settingId == 'globalAppearance'
+        && data.wallpaperBrightness is int
+        && data.wallpaperBrightness >= 20
+        && data.wallpaperBrightness <= 100
+        && data.isPublic is bool
+        && data.isPublic == true
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Validation Blueprint: AdminUser
     function isValidAdminUser(data, userId) {
       return data.keys().hasAll(['uid', 'role', 'createdAt'])
@@ -253,6 +300,8 @@ service cloud.firestore {
             'accountLabel',
             'backupDriveLinks',
             'subtitles',
+            'infoHash',
+            'fileIndex',
             'updatedByUid',
             'updatedAt'
           ])
@@ -298,31 +347,169 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(workId);
     }
 
-    // Site entry access gate (hashed passcode check for visitors; writable ONLY by verified admins)
+    // Site global settings (accessGate & globalAppearance; writable ONLY by verified admins)
     match /siteSettings/{settingId} {
-      allow get: if settingId == 'accessGate' && (isAdmin() || resource == null || existing().isPublic == true);
+      allow get: if (settingId == 'accessGate' || settingId == 'globalAppearance')
+        && (isAdmin() || resource == null || existing().isPublic == true);
       allow list: if false;
 
       allow create: if isAdmin()
         && isValidId(settingId)
-        && isValidAccessGate(incoming(), settingId)
+        && (
+          (settingId == 'accessGate' && isValidAccessGate(incoming(), settingId))
+          || (settingId == 'globalAppearance' && isValidGlobalAppearance(incoming(), settingId))
+        )
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
       allow update: if isAdmin()
-        && isValidAccessGate(incoming(), settingId)
         && isValidId(settingId)
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'enabled',
-          'passcodeHash',
-          'gateVersion',
-          'updatedByUid',
-          'updatedAt'
-        ]);
+        && (
+          (
+            settingId == 'accessGate'
+            && isValidAccessGate(incoming(), settingId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'enabled',
+              'passcodeHash',
+              'gateVersion',
+              'updatedByUid',
+              'updatedAt'
+            ])
+          )
+          || (
+            settingId == 'globalAppearance'
+            && isValidGlobalAppearance(incoming(), settingId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'wallpaperBrightness',
+              'updatedByUid',
+              'updatedAt'
+            ])
+          )
+        );
 
-      allow delete: if isAdmin() && settingId == 'accessGate';
+      allow delete: if isAdmin() && (settingId == 'accessGate' || settingId == 'globalAppearance');
+    }
+
+    // Validation Blueprint: CatalogOverride
+    function isValidCatalogOverride(data, seriesId) {
+      return data.keys().hasAll([
+          'seriesId',
+          'isDeleted',
+          'title',
+          'originalTitle',
+          'coverImage',
+          'bannerImage',
+          'genres',
+          'dubStudio',
+          'rating',
+          'synopsis',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'seriesId',
+          'isDeleted',
+          'title',
+          'originalTitle',
+          'coverImage',
+          'bannerImage',
+          'genres',
+          'dubStudio',
+          'rating',
+          'synopsis',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.seriesId is string
+        && data.seriesId.size() >= 1
+        && data.seriesId.size() <= 128
+        && data.seriesId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.seriesId == seriesId
+        && data.isDeleted is bool
+        && data.title is string
+        && data.title.size() <= 200
+        && data.originalTitle is string
+        && data.originalTitle.size() <= 200
+        && data.coverImage is string
+        && data.coverImage.size() <= 400000
+        && data.bannerImage is string
+        && data.bannerImage.size() <= 400000
+        && data.genres is list
+        && data.genres.size() <= 8
+        && (data.genres.size() == 0 || data.genres[0] is string)
+        && data.dubStudio is string
+        && data.dubStudio.size() <= 120
+        && data.rating is number
+        && data.rating >= 0
+        && data.rating <= 10
+        && data.synopsis is string
+        && data.synopsis.size() <= 4000
+        && data.isPublic is bool
+        && data.isPublic == true
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: SeasonOverride
+    function isValidSeasonOverride(data, overrideId) {
+      return data.keys().hasAll([
+          'overrideId',
+          'seriesId',
+          'seasonId',
+          'seasonTitle',
+          'episodes',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'overrideId',
+          'seriesId',
+          'seasonId',
+          'seasonTitle',
+          'episodes',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.overrideId is string
+        && data.overrideId.size() >= 1
+        && data.overrideId.size() <= 128
+        && data.overrideId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.overrideId == overrideId
+        && data.seriesId is string
+        && data.seriesId.size() >= 1
+        && data.seriesId.size() <= 128
+        && data.seriesId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.seasonId is string
+        && data.seasonId.size() >= 1
+        && data.seasonId.size() <= 128
+        && data.seasonId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.seasonTitle is string
+        && data.seasonTitle.size() <= 200
+        && data.episodes is list
+        && data.episodes.size() <= 250
+        && (data.episodes.size() == 0 || data.episodes[0] is map)
+        && data.isPublic is bool
+        && data.isPublic == true
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     // Admin registry (admin-only read/write, no self-promotion)
@@ -342,6 +529,369 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['role']);
 
       allow delete: if isAdmin() && isValidId(userId) && userId != request.auth.uid;
+    }
+
+    // Catalog metadata overrides & soft-deletes (readable publicly, writable ONLY by verified admins)
+    match /catalogOverrides/{seriesId} {
+      allow get: if isValidId(seriesId) && (isAdmin() || (resource != null && existing().isPublic == true));
+      allow list: if resource.data.isPublic == true;
+
+      allow create: if isAdmin()
+        && isValidId(seriesId)
+        && isValidCatalogOverride(incoming(), seriesId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidCatalogOverride(incoming(), seriesId)
+        && isValidId(seriesId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'isDeleted',
+          'title',
+          'originalTitle',
+          'coverImage',
+          'bannerImage',
+          'genres',
+          'dubStudio',
+          'rating',
+          'synopsis',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(seriesId);
+    }
+
+    // Season episode overrides (merged/split/renamed/reordered episodes per season)
+    match /seasonOverrides/{overrideId} {
+      allow get: if isValidId(overrideId) && (isAdmin() || (resource != null && existing().isPublic == true));
+      allow list: if resource.data.isPublic == true;
+
+      allow create: if isAdmin()
+        && isValidId(overrideId)
+        && isValidSeasonOverride(incoming(), overrideId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidSeasonOverride(incoming(), overrideId)
+        && isValidId(overrideId)
+        && incoming().seriesId == existing().seriesId
+        && incoming().seasonId == existing().seasonId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'seasonTitle',
+          'episodes',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+
+      allow delete: if isAdmin() && isValidId(overrideId);
+    }
+
+    // Validation Blueprint: WatchParty
+    function isValidWatchParty(data, roomCode) {
+      return data.keys().hasAll([
+          'roomCode',
+          'hostUid',
+          'hostName',
+          'seriesId',
+          'seriesTitle',
+          'seriesCategory',
+          'tmdbId',
+          'seasonNumber',
+          'episodeId',
+          'episodeNumber',
+          'episodeTitle',
+          'serverEngine',
+          'isPlaying',
+          'currentTime',
+          'manualTimestampText',
+          'playbackRevision',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'hostUid',
+          'hostName',
+          'seriesId',
+          'seriesTitle',
+          'seriesCategory',
+          'tmdbId',
+          'seasonNumber',
+          'episodeId',
+          'episodeNumber',
+          'episodeTitle',
+          'serverEngine',
+          'isPlaying',
+          'currentTime',
+          'manualTimestampText',
+          'playbackRevision',
+          'status',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.roomCode is string
+        && data.roomCode.size() == 6
+        && data.roomCode.matches('^[A-Z0-9]{6}$')
+        && data.roomCode == roomCode
+        && data.hostUid is string
+        && data.hostUid.size() >= 1
+        && data.hostUid.size() <= 128
+        && data.hostName is string
+        && data.hostName.size() >= 1
+        && data.hostName.size() <= 60
+        && data.seriesId is string
+        && data.seriesId.size() >= 1
+        && data.seriesId.size() <= 128
+        && data.seriesId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.seriesTitle is string
+        && data.seriesTitle.size() >= 1
+        && data.seriesTitle.size() <= 200
+        && data.seriesCategory is string
+        && data.seriesCategory.size() >= 1
+        && data.seriesCategory.size() <= 20
+        && (data.seriesCategory == 'anime' || data.seriesCategory == 'movie' || data.seriesCategory == 'dubbed' || data.seriesCategory == 'tv')
+        && data.tmdbId is int
+        && data.tmdbId >= 0
+        && data.tmdbId <= 100000000
+        && data.seasonNumber is int
+        && data.seasonNumber >= 1
+        && data.seasonNumber <= 100
+        && data.episodeId is string
+        && data.episodeId.size() >= 1
+        && data.episodeId.size() <= 128
+        && data.episodeId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.episodeNumber is int
+        && data.episodeNumber >= 1
+        && data.episodeNumber <= 2000
+        && data.episodeTitle is string
+        && data.episodeTitle.size() >= 1
+        && data.episodeTitle.size() <= 200
+        && data.serverEngine is string
+        && data.serverEngine.size() >= 1
+        && data.serverEngine.size() <= 20
+        && (data.serverEngine == 'nexstream' || data.serverEngine == 'native' || data.serverEngine == 'embed')
+        && data.isPlaying is bool
+        && data.currentTime is number
+        && data.currentTime >= 0
+        && data.currentTime <= 86400
+        && data.manualTimestampText is string
+        && data.manualTimestampText.size() <= 16
+        && data.playbackRevision is int
+        && data.playbackRevision >= 1
+        && data.playbackRevision <= 100000000
+        && data.status is string
+        && data.status.size() >= 1
+        && data.status.size() <= 20
+        && (data.status == 'active' || data.status == 'ended')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: WatchPartyParticipant
+    function isValidWatchPartyParticipant(data, roomCode, userId) {
+      return data.keys().hasAll([
+          'roomCode',
+          'userId',
+          'displayName',
+          'isHost',
+          'reportedTime',
+          'joinedAt',
+          'lastSeenAt'
+        ])
+        && data.keys().hasOnly([
+          'roomCode',
+          'userId',
+          'displayName',
+          'isHost',
+          'reportedTime',
+          'joinedAt',
+          'lastSeenAt'
+        ])
+        && data.roomCode is string
+        && data.roomCode.size() == 6
+        && data.roomCode.matches('^[A-Z0-9]{6}$')
+        && data.roomCode == roomCode
+        && data.userId is string
+        && data.userId.size() >= 1
+        && data.userId.size() <= 128
+        && data.userId == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 60
+        && data.isHost is bool
+        && data.reportedTime is number
+        && data.reportedTime >= 0
+        && data.reportedTime <= 86400
+        && data.joinedAt is timestamp
+        && data.lastSeenAt is timestamp;
+    }
+
+    // Validation Blueprint: WatchPartyMessage
+    function isValidWatchPartyMessage(data, roomCode, messageId) {
+      return data.keys().hasAll([
+          'messageId',
+          'roomCode',
+          'senderUid',
+          'senderName',
+          'text',
+          'kind',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'messageId',
+          'roomCode',
+          'senderUid',
+          'senderName',
+          'text',
+          'kind',
+          'createdAt'
+        ])
+        && data.messageId is string
+        && data.messageId.size() >= 1
+        && data.messageId.size() <= 128
+        && data.messageId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.messageId == messageId
+        && data.roomCode is string
+        && data.roomCode.size() == 6
+        && data.roomCode.matches('^[A-Z0-9]{6}$')
+        && data.roomCode == roomCode
+        && data.senderUid is string
+        && data.senderUid.size() >= 1
+        && data.senderUid.size() <= 128
+        && data.senderName is string
+        && data.senderName.size() >= 1
+        && data.senderName.size() <= 60
+        && data.text is string
+        && data.text.size() >= 1
+        && data.text.size() <= 400
+        && data.kind is string
+        && data.kind.size() >= 1
+        && data.kind.size() <= 16
+        && (data.kind == 'chat' || data.kind == 'system')
+        && data.createdAt is timestamp;
+    }
+
+    // Watch Party rooms keyed by 6-character uppercase code
+    match /watchParties/{roomCode} {
+      allow get: if isVerifiedUser() && isValidId(roomCode) && roomCode.matches('^[A-Z0-9]{6}$');
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.hostUid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(roomCode)
+        && isValidWatchParty(incoming(), roomCode)
+        && incoming().hostUid == request.auth.uid
+        && incoming().status == 'active'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(roomCode)
+        && isValidWatchParty(incoming(), roomCode)
+        && (existing().hostUid == request.auth.uid || isAdmin())
+        && incoming().hostUid == existing().hostUid
+        && incoming().hostName == existing().hostName
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'seriesId',
+          'seriesTitle',
+          'seriesCategory',
+          'tmdbId',
+          'seasonNumber',
+          'episodeId',
+          'episodeNumber',
+          'episodeTitle',
+          'serverEngine',
+          'isPlaying',
+          'currentTime',
+          'manualTimestampText',
+          'playbackRevision',
+          'status',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(roomCode)
+        && (existing().hostUid == request.auth.uid || isAdmin());
+
+      match /participants/{userId} {
+        allow get: if isVerifiedUser()
+          && isValidId(roomCode)
+          && isValidId(userId)
+          && exists(/databases/$(database)/documents/watchParties/$(roomCode));
+
+        allow list: if isVerifiedUser()
+          && resource.data.roomCode == roomCode
+          && exists(/databases/$(database)/documents/watchParties/$(roomCode)/participants/$(request.auth.uid));
+
+        allow create: if isVerifiedUser()
+          && isValidId(roomCode)
+          && isValidId(userId)
+          && userId == request.auth.uid
+          && isValidWatchPartyParticipant(incoming(), roomCode, userId)
+          && exists(/databases/$(database)/documents/watchParties/$(roomCode))
+          && incoming().isHost == (get(/databases/$(database)/documents/watchParties/$(roomCode)).data.hostUid == request.auth.uid)
+          && incoming().joinedAt == request.time
+          && incoming().lastSeenAt == request.time;
+
+        allow update: if isVerifiedUser()
+          && isValidId(roomCode)
+          && isValidId(userId)
+          && userId == request.auth.uid
+          && isValidWatchPartyParticipant(incoming(), roomCode, userId)
+          && incoming().roomCode == existing().roomCode
+          && incoming().userId == existing().userId
+          && incoming().isHost == existing().isHost
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().lastSeenAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'reportedTime',
+            'lastSeenAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidId(roomCode)
+          && isValidId(userId)
+          && (userId == request.auth.uid
+            || get(/databases/$(database)/documents/watchParties/$(roomCode)).data.hostUid == request.auth.uid
+            || isAdmin());
+      }
+
+      match /messages/{messageId} {
+        allow get: if isVerifiedUser()
+          && isValidId(roomCode)
+          && isValidId(messageId)
+          && exists(/databases/$(database)/documents/watchParties/$(roomCode)/participants/$(request.auth.uid));
+
+        allow list: if isVerifiedUser()
+          && resource.data.roomCode == roomCode
+          && exists(/databases/$(database)/documents/watchParties/$(roomCode)/participants/$(request.auth.uid));
+
+        allow create: if isVerifiedUser()
+          && isValidId(roomCode)
+          && isValidId(messageId)
+          && isValidWatchPartyMessage(incoming(), roomCode, messageId)
+          && incoming().senderUid == request.auth.uid
+          && exists(/databases/$(database)/documents/watchParties/$(roomCode)/participants/$(request.auth.uid))
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedUser()
+          && isValidId(roomCode)
+          && isValidId(messageId)
+          && (existing().senderUid == request.auth.uid
+            || get(/databases/$(database)/documents/watchParties/$(roomCode)).data.hostUid == request.auth.uid
+            || isAdmin());
+      }
     }
   }
 }

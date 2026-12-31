@@ -22,6 +22,7 @@ import {
   Loader2,
   Magnet,
   HardDrive,
+  RefreshCw,
 } from 'lucide-react';
 import { DubEpisode, DubSeason, DubSeries } from '../data/mockData.ts';
 import {
@@ -70,12 +71,16 @@ interface AdminCatalogManagerProps {
   onShowToast: (msg: string) => void;
   onJumpToEpisodes: (seriesId: string) => void;
   onOpenCreateWork?: () => void;
+  onManualCloudSync?: () => void;
+  syncingCloud?: boolean;
 }
 
 export const AdminCatalogManager: React.FC<AdminCatalogManagerProps> = ({
   onShowToast,
   onJumpToEpisodes,
   onOpenCreateWork,
+  onManualCloudSync,
+  syncingCloud = false,
 }) => {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [catFilter, setCatFilter] = useState<'all' | CustomWorkCategory>('all');
@@ -241,16 +246,29 @@ export const AdminCatalogManager: React.FC<AdminCatalogManagerProps> = ({
           </p>
         </div>
 
-        {onOpenCreateWork && (
-          <button
-            type="button"
-            onClick={onOpenCreateWork}
-            className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer shrink-0 shadow"
-          >
-            <Plus className="w-4 h-4" />
-            <span>إضافة مسلسل / فيلم جديد</span>
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onManualCloudSync && (
+            <button
+              type="button"
+              disabled={syncingCloud}
+              onClick={onManualCloudSync}
+              className="px-3.5 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 disabled:opacity-60 text-emerald-300 border border-emerald-500/35 font-bold text-xs flex items-center gap-1.5 cursor-pointer shrink-0 whitespace-nowrap"
+            >
+              <RefreshCw className={`w-4 h-4 ${syncingCloud ? 'animate-spin' : ''}`} />
+              <span>{syncingCloud ? 'جاري المزامنة...' : 'مزامنة السحابة يدوياً'}</span>
+            </button>
+          )}
+          {onOpenCreateWork && (
+            <button
+              type="button"
+              onClick={onOpenCreateWork}
+              className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black text-xs flex items-center gap-1.5 cursor-pointer shrink-0 shadow whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              <span>إضافة مسلسل / فيلم جديد</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {errorMsg && (

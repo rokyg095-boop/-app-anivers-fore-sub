@@ -192,11 +192,15 @@ export const NexstreamTvSection: React.FC<NexstreamTvSectionProps> = ({
               <span>مشغّل NexStream المباشر</span>
               <span className="text-sky-200/70">·</span>
               <span className="text-sky-100 font-mono text-[11px] sm:text-xs tabular-nums whitespace-nowrap shrink-0">
-                الموسم {safeSeason} · الحلقة {safeEpisode}
+                {mediaType === 'movie'
+                  ? 'فيلم كامل'
+                  : `الموسم ${safeSeason} · الحلقة ${safeEpisode}`}
               </span>
               {resolvedInfo?.tmdbId && (
                 <span className="hidden sm:inline text-[10px] font-mono text-white/90 bg-white/15 px-1.5 py-0.5 rounded border border-white/25 whitespace-nowrap shrink-0" dir="ltr">
-                  embed/tv/{resolvedInfo.tmdbId}/{safeSeason}/{safeEpisode}
+                  {mediaType === 'movie'
+                    ? `embed/movie/${resolvedInfo.tmdbId}`
+                    : `embed/tv/${resolvedInfo.tmdbId}/${safeSeason}/${safeEpisode}`}
                 </span>
               )}
             </div>
@@ -209,34 +213,38 @@ export const NexstreamTvSection: React.FC<NexstreamTvSectionProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {/* Quick Prev / Next Episode Controls */}
-          <button
-            type="button"
-            disabled={safeEpisode <= 1}
-            onClick={() => onChangeEpisode(Math.max(1, safeEpisode - 1))}
-            className="px-2.5 py-1.5 rounded-lg glass-pill glass-pill-hover disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
-            title="الحلقة السابقة"
-          >
-            <ChevronRight className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">السابقة</span>
-          </button>
+          {/* Quick Prev / Next Episode Controls (TV only) */}
+          {mediaType !== 'movie' && (
+            <>
+              <button
+                type="button"
+                disabled={safeEpisode <= 1}
+                onClick={() => onChangeEpisode(Math.max(1, safeEpisode - 1))}
+                className="px-2.5 py-1.5 rounded-lg glass-pill glass-pill-hover disabled:opacity-40 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+                title="الحلقة السابقة"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">السابقة</span>
+              </button>
 
-          <button
-            type="button"
-            onClick={() => onChangeEpisode(safeEpisode + 1)}
-            className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-sky-50 text-[#1b3268] text-[11px] font-bold flex items-center gap-1 cursor-pointer shadow-sm whitespace-nowrap shrink-0"
-            title="الحلقة التالية"
-          >
-            <span className="hidden sm:inline">التالية</span>
-            <ChevronLeft className="w-3.5 h-3.5" />
-          </button>
+              <button
+                type="button"
+                onClick={() => onChangeEpisode(safeEpisode + 1)}
+                className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-sky-50 text-[#1b3268] text-[11px] font-bold flex items-center gap-1 cursor-pointer shadow-sm whitespace-nowrap shrink-0"
+                title="الحلقة التالية"
+              >
+                <span className="hidden sm:inline">التالية</span>
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
 
           {hasDriveForCurrentEpisode && onOpenDrivePlayer && (
             <button
               type="button"
               onClick={onOpenDrivePlayer}
               className="px-3 py-1.5 rounded-lg glass-pill glass-pill-hover text-white text-[11px] font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
-              title="تشغيل نفس الحلقة عبر Google Drive"
+              title="تشغيل نفس العمل عبر Google Drive"
             >
               <Play className="w-3 h-3 fill-white" />
               <span>Google Drive</span>
@@ -251,7 +259,11 @@ export const NexstreamTvSection: React.FC<NexstreamTvSectionProps> = ({
           <iframe
             key={embedUrl}
             src={embedUrl}
-            title={`NexStream - ${seriesTitle} S${safeSeason}E${safeEpisode}`}
+            title={
+              mediaType === 'movie'
+                ? `NexStream - ${seriesTitle}`
+                : `NexStream - ${seriesTitle} S${safeSeason}E${safeEpisode}`
+            }
             className="w-full h-full border-0"
             allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
             allowFullScreen
@@ -271,7 +283,9 @@ export const NexstreamTvSection: React.FC<NexstreamTvSectionProps> = ({
           <div className="absolute inset-0 bg-[#1a3f8c]/90 backdrop-blur-md flex flex-col items-center justify-center gap-3 p-4 text-center z-10">
             <Loader2 className="w-8 h-8 text-white animate-spin" />
             <p className="text-xs sm:text-sm font-bold text-white">
-              جاري تحميل الموسم {safeSeason} · الحلقة {safeEpisode} عبر NexStream...
+              {mediaType === 'movie'
+                ? `جاري تحميل الفيلم (${seriesTitle}) عبر NexStream...`
+                : `جاري تحميل الموسم ${safeSeason} · الحلقة ${safeEpisode} عبر NexStream...`}
             </p>
           </div>
         )}
@@ -311,8 +325,8 @@ export const NexstreamTvSection: React.FC<NexstreamTvSectionProps> = ({
         )}
       </div>
 
-      {/* Fallback Season & Episode Selector Buttons (shown prominently when series has no defined episodes) */}
-      {!hasDefinedEpisodes && (
+      {/* Fallback Season & Episode Selector Buttons (shown prominently when TV series has no defined episodes) */}
+      {!hasDefinedEpisodes && mediaType !== 'movie' && (
         <div className="p-4 sm:p-5 bg-white/10 border-t border-white/20 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div className="text-xs font-bold text-white flex items-center gap-1.5">

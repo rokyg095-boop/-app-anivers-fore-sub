@@ -64,7 +64,80 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
     setTmdbEnrichment(null);
   }, [series.id]);
 
-  const activeSeason: DubSeason = series.seasons[selectedSeasonIndex] || series.seasons[0];
+  const isTmdbSynthesizedWork = series.id.startsWith('tmdb-');
+  const effectiveSeasons: DubSeason[] = React.useMemo(() => {
+    const baseSeasons = Array.isArray(series.seasons) ? series.seasons : [];
+    const targetSeasonCount =
+      isTmdbSynthesizedWork &&
+      series.category !== 'movie' &&
+      tmdbEnrichment?.found &&
+      tmdbEnrichment.seasonsCount &&
+      tmdbEnrichment.seasonsCount > baseSeasons.length
+        ? Math.min(40, tmdbEnrichment.seasonsCount)
+        : Math.max(1, baseSeasons.length);
+
+    return Array.from({ length: targetSeasonCount }, (_, idx) => {
+      const sNum = idx + 1;
+      const existing = baseSeasons.find((s) => s.seasonNumber === sNum) || baseSeasons[idx];
+      const enrichedEpsForSeason =
+        isTmdbSynthesizedWork &&
+        tmdbEnrichment?.found &&
+        Array.isArray(tmdbEnrichment.episodes) &&
+        tmdbEnrichment.episodes.length > 0 &&
+        tmdbEnrichment.episodes.some((ep) => ep.seasonNumber === sNum)
+          ? tmdbEnrichment.episodes
+              .filter((ep) => ep.seasonNumber === sNum)
+              .map((ep): DubEpisode => ({
+                id: `${series.id}-s${sNum}e${ep.episodeNumber}`,
+                episodeNumber: ep.episodeNumber,
+                title: ep.name || `الحلقة ${ep.episodeNumber}`,
+                duration: ep.durationText || (series.category === 'movie' ? 'فيلم كامل' : '45:00'),
+                thumbnail: ep.stillUrl || series.bannerImage || series.coverImage,
+                videoUrl: '',
+                dubStudio: series.dubStudio || 'TMDB · NexStream HD',
+                voiceActors: (ep.guestStars || []).map((g) => g.name).filter(Boolean),
+                releaseDate: ep.airDate || '',
+                description: ep.overview || series.synopsis || '',
+              }))
+          : null;
+
+      if (enrichedEpsForSeason && enrichedEpsForSeason.length > 0) {
+        return {
+          id: existing?.id || `${series.id}-s${sNum}`,
+          seasonNumber: sNum,
+          title: existing?.title || `الموسم ${sNum}`,
+          episodesCount: enrichedEpsForSeason.length,
+          episodes: enrichedEpsForSeason,
+        };
+      }
+
+      if (existing) return existing;
+
+      return {
+        id: `${series.id}-s${sNum}`,
+        seasonNumber: sNum,
+        title: `الموسم ${sNum}`,
+        episodesCount: 1,
+        episodes: [
+          {
+            id: `${series.id}-s${sNum}e1`,
+            episodeNumber: 1,
+            title: 'الحلقة 1',
+            duration: '45:00',
+            thumbnail: series.bannerImage || series.coverImage,
+            videoUrl: '',
+            dubStudio: series.dubStudio || 'TMDB · NexStream HD',
+            voiceActors: [],
+            releaseDate: '',
+            description: series.synopsis || '',
+          },
+        ],
+      };
+    });
+  }, [series, isTmdbSynthesizedWork, tmdbEnrichment]);
+
+  const activeSeason: DubSeason =
+    effectiveSeasons[selectedSeasonIndex] || effectiveSeasons[0];
   const favorited = isFavorite(series.id);
 
   // Automatic TMDB enrichment for series cast & active season episodes
@@ -85,12 +158,25 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [series.id, series.title, series.originalTitle, series.category, activeSeason?.seasonNumber]);
+  }, [series.id, series.tmdbId, series.title, series.originalTitle, series.category, activeSeason?.seasonNumber]);
 
   const resolvedTmdbId = tmdbEnrichment?.tmdbId || series.tmdbId || undefined;
-  const seriesWithTmdb: DubSeries = resolvedTmdbId
-    ? { ...series, tmdbId: resolvedTmdbId }
-    : series;
+  const seriesWithTmdb: DubSeries = React.useMemo(
+    () => ({
+      ...series,
+      ...(resolvedTmdbId ? { tmdbId: resolvedTmdbId } : {}),
+      seasons: effectiveSeasons,
+      episodes:
+        effectiveSeasons.flatMap((s) => s.episodes || []).length > 0
+          ? effectiveSeasons.flatMap((s) => s.episodes || [])
+          : series.episodes,
+      episodesCount:
+        activeSeason?.episodes?.length ||
+        series.episodesCount ||
+        1,
+    }),
+    [series, resolvedTmdbId, effectiveSeasons, activeSeason?.episodes?.length]
+  );
 
   const isEpisodeAvailable = (ep: DubEpisode) =>
     isEpisodeAvailableForWatch(
@@ -262,11 +348,11 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                       </span>
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">
-                        {series.seasons.length}{' '}
-                        {series.seasons.length === 1 ? 'موسم' : 'مواسم'}
+                        {effectiveSeasons.length}{' '}
+                        {effectiveSeasons.length === 1 ? 'موسم' : 'مواسم'}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">{series.episodesCount} حلقة</span>
+                      <span className="tabular-nums">{seriesWithTmdb.episodesCount} حلقة</span>
                       <span aria-hidden="true">·</span>
                       <span className="text-white/75">
                         {series.genres.slice(0, 3).join('، ')}
@@ -382,7 +468,10 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          onPlayEpisode(buildEnrichedPlayableEpisode(firstPlayableEpisode), series)
+                          onPlayEpisode(
+                            buildEnrichedPlayableEpisode(firstPlayableEpisode),
+                            seriesWithTmdb
+                          )
                         }
                         className="min-h-[44px] px-6 py-2.5 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] font-black text-xs sm:text-sm flex items-center gap-2.5 shadow-lg transition-all cursor-pointer active:scale-95"
                       >
@@ -856,7 +945,7 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
               </div>
 
               <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
-                {series.seasons.map((season, idx) => {
+                {effectiveSeasons.map((season, idx) => {
                   const active = selectedSeasonIndex === idx;
                   return (
                     <button

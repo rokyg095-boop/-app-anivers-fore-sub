@@ -1,5 +1,13 @@
 import { useEffect, useState } from 'react';
 import animeSkyBg from '../assets/images/anime_sky_backdrop_1798711303904.jpg';
+import {
+  applyWallpaperBrightnessCss,
+  getSavedGlobalWallpaperState,
+  getSavedWallpaperBrightness,
+  GLOBAL_WALLPAPER_STORAGE_KEY,
+  GLOBAL_WALLPAPER_UPDATED_EVENT,
+  StoredGlobalWallpaperState,
+} from './wallpaperBrightness.ts';
 
 export type SiteBackgroundMode = 'preset' | 'upload' | 'url';
 
@@ -13,7 +21,9 @@ export type SiteBackgroundPresetId =
 export interface SiteBackgroundConfig {
   mode: SiteBackgroundMode;
   presetId: SiteBackgroundPresetId;
-  customUrl: string; // direct http(s) URL or compressed data URL
+  customUrl: string; // direct http(s) URL, asset path, lossless data URL, or idb://personal
+  clarityBoost?: boolean;
+  updatedAtMs?: number;
 }
 
 export interface SiteBackgroundPreset {
@@ -31,22 +41,22 @@ export const SITE_BACKGROUND_PRESETS: SiteBackgroundPreset[] = [
   {
     id: 'default',
     name: 'الأزرق الزجاجي الافتراضي',
-    description: 'تدرج أزرق سماوي متوازن مع سماء أنمي ناعمة خلف الزجاج.',
+    description: 'سماء الأنمي بدقتها الأصلية الكاملة بدون أي غبش خلف البطاقات الزجاجية.',
     gradient:
       'linear-gradient(145deg, #1b4692 0%, #2764be 28%, #3b84dc 58%, #4f9df0 82%, #265db2 100%)',
     imageUrl: animeSkyBg,
-    overlayClass: 'bg-gradient-to-b from-[#1e4c9c]/32 via-[#3278d2]/20 to-[#1a438d]/42',
-    blurClass: 'blur-[1.5px]',
-    opacityClass: 'opacity-85',
+    overlayClass: '',
+    blurClass: 'blur-0',
+    opacityClass: 'opacity-100',
   },
   {
     id: 'anime-sky',
     name: 'مشهد أنمي أزرق',
-    description: 'إظهار خلفية سماء الأنمي بوضوح أكبر مع تعتيم خفيف للقراءة.',
+    description: 'إظهار خلفية سماء الأنمي بألوانها الأصلية وحدّتها الكاملة.',
     gradient:
       'linear-gradient(145deg, #173f88 0%, #2460b8 45%, #3f8ce2 100%)',
     imageUrl: animeSkyBg,
-    overlayClass: 'bg-gradient-to-b from-[#133372]/28 via-[#1f53a4]/18 to-[#122e68]/40',
+    overlayClass: '',
     blurClass: 'blur-0',
     opacityClass: 'opacity-100',
   },
@@ -86,11 +96,81 @@ export const DEFAULT_SITE_BACKGROUND: SiteBackgroundConfig = {
   mode: 'preset',
   presetId: 'default',
   customUrl: '',
+  clarityBoost: false,
+  updatedAtMs: 0,
 };
 
 const STORAGE_KEY = 'aniverse_site_bg_v1';
 export const SITE_BACKGROUND_CHANGED_EVENT = 'aniverse:site-background-changed';
-const MAX_DATA_URL_CHARS = 1_800_000; // ~1.35 MB binary image safe budget for localStorage
+const MAX_LOCALSTORAGE_DATA_URL_CHARS = 3_000_000; // Store lossless Data URLs up to ~2.2MB in localStorage
+const MAX_UPLOAD_BYTES = 12 * 1024 * 1024; // Up to 12MB original files without any canvas re-encoding
+const IDB_REF_PERSONAL = 'idb://personal-wallpaper';
+const IDB_DB_NAME = 'aniverse_bg_media_v1';
+const IDB_STORE_NAME = 'wallpapers';
+
+function openWallpaperDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !('indexedDB' in window)) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(IDB_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE_NAME)) {
+          db.createObjectStore(IDB_STORE_NAME);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function saveIdbWallpaperDataUrl(dataUrl: string): Promise<boolean> {
+  const db = await openWallpaperDb();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+      tx.objectStore(IDB_STORE_NAME).put(dataUrl, 'personal');
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch {
+      db.close();
+      resolve(false);
+    }
+  });
+}
+
+async function loadIdbWallpaperDataUrl(): Promise<string | null> {
+  const db = await openWallpaperDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE_NAME, 'readonly');
+      const req = tx.objectStore(IDB_STORE_NAME).get('personal');
+      req.onsuccess = () => {
+        db.close();
+        const val = req.result;
+        resolve(typeof val === 'string' && val.startsWith('data:image/') ? val : null);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
 
 function sanitizeConfig(raw: unknown): SiteBackgroundConfig {
   if (!raw || typeof raw !== 'object') return DEFAULT_SITE_BACKGROUND;
@@ -100,21 +180,24 @@ function sanitizeConfig(raw: unknown): SiteBackgroundConfig {
   );
   const presetId: SiteBackgroundPresetId =
     obj.presetId && validPresetIds.has(obj.presetId) ? obj.presetId : 'default';
+  const clarityBoost = typeof obj.clarityBoost === 'boolean' ? obj.clarityBoost : undefined;
+  const updatedAtMs = typeof obj.updatedAtMs === 'number' ? obj.updatedAtMs : 0;
 
   const customUrl = typeof obj.customUrl === 'string' ? obj.customUrl.trim() : '';
-  if (obj.mode === 'upload' && customUrl.startsWith('data:image/')) {
-    return { mode: 'upload', presetId, customUrl };
+  if (obj.mode === 'upload' && (customUrl.startsWith('data:image/') || customUrl === IDB_REF_PERSONAL)) {
+    return { mode: 'upload', presetId, customUrl, clarityBoost, updatedAtMs };
   }
   if (obj.mode === 'url' && isValidBackgroundImageUrl(customUrl)) {
-    return { mode: 'url', presetId, customUrl };
+    return { mode: 'url', presetId, customUrl, clarityBoost, updatedAtMs };
   }
-  return { mode: 'preset', presetId, customUrl: '' };
+  return { mode: 'preset', presetId, customUrl: '', clarityBoost, updatedAtMs };
 }
 
 export function isValidBackgroundImageUrl(url: string): boolean {
   const trimmed = url.trim();
   if (!trimmed) return false;
   if (trimmed.startsWith('data:image/')) return true;
+  if (trimmed === IDB_REF_PERSONAL) return true;
   if (trimmed.startsWith('/')) return true;
   try {
     const parsed = new URL(trimmed);
@@ -140,37 +223,96 @@ export interface SaveBackgroundResult {
   error?: string;
 }
 
+export function resolveEffectiveSiteBackground(
+  localConfig: SiteBackgroundConfig,
+  globalState: StoredGlobalWallpaperState = getSavedGlobalWallpaperState()
+): SiteBackgroundConfig {
+  const hasGlobalUrl = Boolean(globalState.wallpaperUrl);
+  const localTs = localConfig.updatedAtMs || 0;
+  const globalTs = globalState.updatedAtMs || 0;
+
+  // Admin's global wallpaper applies to everyone unless the visitor explicitly chose a newer personal wallpaper
+  const useGlobalWallpaper =
+    hasGlobalUrl &&
+    (globalTs >= localTs || (localConfig.mode === 'preset' && localConfig.presetId === 'default'));
+
+  if (useGlobalWallpaper) {
+    return {
+      mode: 'url',
+      presetId: 'anime-sky',
+      customUrl: globalState.wallpaperUrl,
+      clarityBoost:
+        typeof localConfig.clarityBoost === 'boolean'
+          ? localConfig.clarityBoost
+          : globalState.wallpaperClarityBoost,
+      updatedAtMs: globalTs,
+    };
+  }
+
+  return {
+    ...localConfig,
+    clarityBoost:
+      typeof localConfig.clarityBoost === 'boolean'
+        ? localConfig.clarityBoost
+        : globalState.wallpaperClarityBoost,
+  };
+}
+
 export function saveSiteBackground(config: SiteBackgroundConfig): SaveBackgroundResult {
   if (typeof window === 'undefined') return { ok: false, error: 'بيئة المتصفح غير متاحة.' };
-  const clean = sanitizeConfig(config);
+  const clean = sanitizeConfig({
+    ...config,
+    updatedAtMs: config.updatedAtMs ?? Date.now(),
+  });
 
-  if (clean.mode === 'upload' && clean.customUrl.length > MAX_DATA_URL_CHARS) {
-    return {
-      ok: false,
-      error:
-        'الصورة المختارة كبيرة جداً للحفظ المحلي. جرّب صورة أصغر حجماً أو استخدم رابط صورة مباشر (URL).',
+  // If huge original data URL exceeds direct localStorage budget, store losslessly in IndexedDB with localStorage pointer
+  let configToStoreInLocalStorage = clean;
+  if (clean.mode === 'upload' && clean.customUrl.length > MAX_LOCALSTORAGE_DATA_URL_CHARS) {
+    void saveIdbWallpaperDataUrl(clean.customUrl);
+    configToStoreInLocalStorage = {
+      ...clean,
+      customUrl: IDB_REF_PERSONAL,
     };
   }
 
   try {
-    if (clean.mode === 'preset' && clean.presetId === 'default') {
+    if (
+      configToStoreInLocalStorage.mode === 'preset' &&
+      configToStoreInLocalStorage.presetId === 'default' &&
+      !configToStoreInLocalStorage.clarityBoost
+    ) {
       window.localStorage.removeItem(STORAGE_KEY);
     } else {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(configToStoreInLocalStorage));
     }
   } catch (err) {
-    const isQuota =
-      err instanceof DOMException &&
-      (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED');
-    return {
-      ok: false,
-      error: isQuota
-        ? 'تم تجاوز حد التخزين المحلي في المتصفح (localStorage). اختر صورة أصغر حجماً أو استخدم رابطاً مباشراً (URL) بدلاً من الرفع.'
-        : 'تعذّر حفظ الخلفية في المتصفح. حاول مجدداً أو استخدم رابط صورة مباشر.',
-    };
+    // Fallback cleanly to IndexedDB pointer if localStorage quota is tight
+    if (clean.mode === 'upload' && clean.customUrl.startsWith('data:image/')) {
+      try {
+        void saveIdbWallpaperDataUrl(clean.customUrl);
+        window.localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({ ...clean, customUrl: IDB_REF_PERSONAL })
+        );
+      } catch {
+        // Ignore secondary quota error and still apply in-session
+      }
+    } else {
+      const isQuota =
+        err instanceof DOMException &&
+        (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED');
+      return {
+        ok: false,
+        error: isQuota
+          ? 'تم تجاوز حد التخزين المحلي في المتصفح (localStorage). استخدم رابط صورة مباشر (URL) لتوفير المساحة.'
+          : 'تعذّر حفظ الخلفية في المتصفح. حاول مجدداً أو استخدم رابط صورة مباشر.',
+      };
+    }
   }
 
-  applySiteBackgroundCssVar(clean);
+  const effective = resolveEffectiveSiteBackground(clean, getSavedGlobalWallpaperState());
+  applySiteBackgroundCssVar(effective);
+  applyWallpaperBrightnessCss(getSavedWallpaperBrightness(), Boolean(effective.clarityBoost));
   window.dispatchEvent(
     new CustomEvent<SiteBackgroundConfig>(SITE_BACKGROUND_CHANGED_EVENT, { detail: clean })
   );
@@ -178,7 +320,26 @@ export function saveSiteBackground(config: SiteBackgroundConfig): SaveBackground
 }
 
 export function resetSiteBackground(): SaveBackgroundResult {
-  return saveSiteBackground(DEFAULT_SITE_BACKGROUND);
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+  const next: SiteBackgroundConfig = {
+    ...DEFAULT_SITE_BACKGROUND,
+    updatedAtMs: 0,
+  };
+  const effective = resolveEffectiveSiteBackground(next, getSavedGlobalWallpaperState());
+  applySiteBackgroundCssVar(effective);
+  applyWallpaperBrightnessCss(getSavedWallpaperBrightness(), Boolean(effective.clarityBoost));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent<SiteBackgroundConfig>(SITE_BACKGROUND_CHANGED_EVENT, { detail: next })
+    );
+  }
+  return { ok: true };
 }
 
 export function getPresetById(presetId: SiteBackgroundPresetId): SiteBackgroundPreset {
@@ -187,14 +348,18 @@ export function getPresetById(presetId: SiteBackgroundPresetId): SiteBackgroundP
   );
 }
 
-export function resolveSiteBackgroundCssValue(config: SiteBackgroundConfig): string {
-  if ((config.mode === 'upload' || config.mode === 'url') && config.customUrl) {
-    const escaped = config.customUrl.replace(/"/g, '\\"').replace(/\n/g, '');
-    return `url("${escaped}")`;
+export function resolveSiteBackgroundImageUrl(config: SiteBackgroundConfig): string | null {
+  if ((config.mode === 'upload' || config.mode === 'url') && config.customUrl && config.customUrl !== IDB_REF_PERSONAL) {
+    return config.customUrl;
   }
   const preset = getPresetById(config.presetId);
-  if (preset.imageUrl) {
-    const escaped = preset.imageUrl.replace(/"/g, '\\"').replace(/\n/g, '');
+  return preset.imageUrl || null;
+}
+
+export function resolveSiteBackgroundCssValue(config: SiteBackgroundConfig): string {
+  const imageUrl = resolveSiteBackgroundImageUrl(config);
+  if (imageUrl) {
+    const escaped = imageUrl.replace(/"/g, '\\"').replace(/\n/g, '');
     return `url("${escaped}")`;
   }
   return 'none';
@@ -209,75 +374,37 @@ export function applySiteBackgroundCssVar(config: SiteBackgroundConfig): void {
 }
 
 /**
- * Compresses a user-selected image file into a compact JPEG Data URL safe for localStorage.
+ * Reads user-selected image file verbatim at full original resolution and encoding
+ * with ZERO canvas resizing and ZERO JPEG lossy compression.
  */
-export async function compressImageFileToDataUrl(
+export async function readOriginalImageFileAsDataUrl(
   file: File
 ): Promise<{ ok: true; dataUrl: string; sizeKb: number } | { ok: false; error: string }> {
   if (!file.type.startsWith('image/')) {
-    return { ok: false, error: 'الملف المختار ليس صورة صالحة. يرجى اختيار PNG أو JPG أو WebP.' };
+    return { ok: false, error: 'الملف المختار ليس صورة صالحة. يرجى اختيار PNG أو JPG أو WebP أو AVIF.' };
   }
 
-  if (file.size > 15 * 1024 * 1024) {
+  if (file.size > MAX_UPLOAD_BYTES) {
     return {
       ok: false,
-      error: 'حجم الصورة يتجاوز 15 ميجابايت. يرجى اختيار صورة أصغر أو لصق رابط مباشر (URL).',
+      error: 'حجم الصورة يتجاوز 12 ميجابايت. يرجى اختيار صورة أصغر أو لصق رابط مباشر (URL).',
     };
   }
 
-  const readAsDataUrl = (f: File) =>
-    new Promise<string>((resolve, reject) => {
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(String(reader.result || ''));
       reader.onerror = () => reject(new Error('read_failed'));
-      reader.readAsDataURL(f);
+      reader.readAsDataURL(file);
     });
-
-  const loadImage = (src: string) =>
-    new Promise<HTMLImageElement>((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('decode_failed'));
-      img.src = src;
-    });
-
-  try {
-    const rawDataUrl = await readAsDataUrl(file);
-    const img = await loadImage(rawDataUrl);
-
-    const attempts: Array<{ maxDim: number; quality: number }> = [
-      { maxDim: 1600, quality: 0.8 },
-      { maxDim: 1366, quality: 0.72 },
-      { maxDim: 1152, quality: 0.62 },
-      { maxDim: 960, quality: 0.54 },
-    ];
-
-    for (const attempt of attempts) {
-      const scale = Math.min(1, attempt.maxDim / Math.max(img.width, img.height, 1));
-      const targetW = Math.max(1, Math.round(img.width * scale));
-      const targetH = Math.max(1, Math.round(img.height * scale));
-      const canvas = document.createElement('canvas');
-      canvas.width = targetW;
-      canvas.height = targetH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        return { ok: false, error: 'تعذّر ضغط الصورة داخل المتصفح.' };
-      }
-      ctx.drawImage(img, 0, 0, targetW, targetH);
-      const compressed = canvas.toDataURL('image/jpeg', attempt.quality);
-      if (compressed.length <= MAX_DATA_URL_CHARS) {
-        const approxBytes = Math.round((compressed.length * 3) / 4);
-        return { ok: true, dataUrl: compressed, sizeKb: Math.max(1, Math.round(approxBytes / 1024)) };
-      }
+    if (!dataUrl.startsWith('data:image/')) {
+      return { ok: false, error: 'تعذّر قراءة بيانات الصورة الأصلية.' };
     }
-
-    return {
-      ok: false,
-      error:
-        'الصورة لا تزال كبيرة جداً بعد الضغط ولا تناسب مساحة التخزين المحلي. جرّب صورة أبسط أو استخدم رابطاً مباشراً (URL).',
-    };
+    const sizeKb = Math.max(1, Math.round(file.size / 1024));
+    return { ok: true, dataUrl, sizeKb };
   } catch {
-    return { ok: false, error: 'تعذّر قراءة الصورة المختارة. جرّب صورة بصيغة JPG أو PNG.' };
+    return { ok: false, error: 'تعذّر قراءة الصورة المختارة. جرّب صورة بصيغة JPG أو PNG أو WebP.' };
   }
 }
 
@@ -287,40 +414,80 @@ export function useSiteBackground(): [
   () => SaveBackgroundResult,
   SiteBackgroundPreset
 ] {
-  const [config, setConfig] = useState<SiteBackgroundConfig>(() => getSavedSiteBackground());
+  const [localConfig, setLocalConfig] = useState<SiteBackgroundConfig>(() => getSavedSiteBackground());
+  const [globalState, setGlobalState] = useState<StoredGlobalWallpaperState>(() =>
+    getSavedGlobalWallpaperState()
+  );
+
+  // Hydrate oversized lossless IndexedDB wallpaper when referenced from localStorage
+  useEffect(() => {
+    if (localConfig.mode === 'upload' && localConfig.customUrl === IDB_REF_PERSONAL) {
+      let active = true;
+      void loadIdbWallpaperDataUrl().then((dataUrl) => {
+        if (!active || !dataUrl) return;
+        setLocalConfig((prev) =>
+          prev.customUrl === IDB_REF_PERSONAL ? { ...prev, customUrl: dataUrl } : prev
+        );
+      });
+      return () => {
+        active = false;
+      };
+    }
+  }, [localConfig.mode, localConfig.customUrl]);
+
+  const effectiveConfig = resolveEffectiveSiteBackground(localConfig, globalState);
 
   useEffect(() => {
-    applySiteBackgroundCssVar(config);
-  }, [config]);
+    applySiteBackgroundCssVar(effectiveConfig);
+    applyWallpaperBrightnessCss(
+      getSavedWallpaperBrightness(),
+      Boolean(effectiveConfig.clarityBoost)
+    );
+  }, [effectiveConfig]);
 
   useEffect(() => {
     const onChanged = (e: Event) => {
       const custom = e as CustomEvent<SiteBackgroundConfig>;
       if (custom.detail) {
-        setConfig(custom.detail);
+        setLocalConfig(custom.detail);
       } else {
-        setConfig(getSavedSiteBackground());
+        setLocalConfig(getSavedSiteBackground());
+      }
+    };
+    const onGlobalChanged = (e: Event) => {
+      const custom = e as CustomEvent<StoredGlobalWallpaperState>;
+      if (custom.detail) {
+        setGlobalState(custom.detail);
+      } else {
+        setGlobalState(getSavedGlobalWallpaperState());
       }
     };
     const onStorage = (e: StorageEvent) => {
       if (e.key === STORAGE_KEY) {
-        const next = getSavedSiteBackground();
-        setConfig(next);
-        applySiteBackgroundCssVar(next);
+        setLocalConfig(getSavedSiteBackground());
+      }
+      if (e.key === GLOBAL_WALLPAPER_STORAGE_KEY) {
+        setGlobalState(getSavedGlobalWallpaperState());
       }
     };
     window.addEventListener(SITE_BACKGROUND_CHANGED_EVENT, onChanged);
+    window.addEventListener(GLOBAL_WALLPAPER_UPDATED_EVENT, onGlobalChanged);
     window.addEventListener('storage', onStorage);
     return () => {
       window.removeEventListener(SITE_BACKGROUND_CHANGED_EVENT, onChanged);
+      window.removeEventListener(GLOBAL_WALLPAPER_UPDATED_EVENT, onGlobalChanged);
       window.removeEventListener('storage', onStorage);
     };
   }, []);
 
   const updateBackground = (next: SiteBackgroundConfig): SaveBackgroundResult => {
-    const result = saveSiteBackground(next);
+    const nextWithTs = {
+      ...next,
+      updatedAtMs: next.updatedAtMs ?? Date.now(),
+    };
+    const result = saveSiteBackground(nextWithTs);
     if (result.ok) {
-      setConfig(sanitizeConfig(next));
+      setLocalConfig(sanitizeConfig(nextWithTs));
     }
     return result;
   };
@@ -328,10 +495,15 @@ export function useSiteBackground(): [
   const resetBackground = (): SaveBackgroundResult => {
     const result = resetSiteBackground();
     if (result.ok) {
-      setConfig(DEFAULT_SITE_BACKGROUND);
+      setLocalConfig(DEFAULT_SITE_BACKGROUND);
     }
     return result;
   };
 
-  return [config, updateBackground, resetBackground, getPresetById(config.presetId)];
+  return [
+    effectiveConfig,
+    updateBackground,
+    resetBackground,
+    getPresetById(effectiveConfig.presetId),
+  ];
 }

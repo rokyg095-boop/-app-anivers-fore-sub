@@ -98,6 +98,9 @@ export interface TmdbSearchResult {
   backdropUrl: string;
   releaseDate: string;
   voteAverage: number;
+  genreIds?: number[];
+  genres?: string[];
+  originalLanguage?: string;
 }
 
 export interface ResolvedEpisodePreWatchInfo {
@@ -255,7 +258,7 @@ export async function searchTmdbWorks(
 }
 
 export async function fetchTmdbEnrichmentForWork(
-  series: Pick<DubSeries, 'id' | 'title' | 'originalTitle' | 'category'>,
+  series: Pick<DubSeries, 'id' | 'title' | 'originalTitle' | 'category' | 'tmdbId'>,
   seasonNumber = 1,
   forceRefresh = false
 ): Promise<TmdbWorkEnrichment | null> {
@@ -282,6 +285,13 @@ export async function fetchTmdbEnrichmentForWork(
   const task = (async () => {
     try {
       const savedMapping = getSavedTmdbMapping(series.id);
+      const effectiveTmdbId =
+        savedMapping?.tmdbId ||
+        (series.tmdbId && Number.isInteger(series.tmdbId) && series.tmdbId > 0
+          ? series.tmdbId
+          : undefined);
+      const effectiveMediaType =
+        savedMapping?.mediaType || (series.category === 'movie' ? 'movie' : 'tv');
       const params = new URLSearchParams({
         seriesId: series.id,
         category: series.category || 'dubbed',
@@ -289,9 +299,9 @@ export async function fetchTmdbEnrichmentForWork(
         originalTitle: series.originalTitle || '',
         seasonNumber: String(safeSeason),
       });
-      if (savedMapping?.tmdbId) {
-        params.set('tmdbId', String(savedMapping.tmdbId));
-        params.set('mediaType', savedMapping.mediaType);
+      if (effectiveTmdbId) {
+        params.set('tmdbId', String(effectiveTmdbId));
+        params.set('mediaType', effectiveMediaType);
       }
 
       const res = await fetch(`/api/tmdb/enrich?${params.toString()}`);

@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ChevronDown,
   Flame,
   Globe,
   Layers,
@@ -11,10 +12,18 @@ import {
   Tv,
   X,
 } from 'lucide-react';
+import { DubEpisode, DubSeries } from '../data/mockData';
+import {
+  compactAndSaveTmdbSectionCache,
+  RawTmdbSearchLikeItem,
+  readTmdbSectionCache,
+  TMDB_TV_CACHE_V3_PREFIX,
+} from '../utils/unifiedSearch';
 import { NexstreamTvSection } from './NexstreamTvSection';
 
-interface TmdbTvItem {
+interface TmdbTvItem extends RawTmdbSearchLikeItem {
   tmdbId: number;
+  mediaType?: 'tv';
   title: string;
   originalTitle: string;
   overview: string;
@@ -23,6 +32,8 @@ interface TmdbTvItem {
   releaseDate: string;
   voteAverage: number;
   genres?: string[];
+  genreIds?: number[];
+  originalLanguage?: string;
 }
 
 interface TmdbEpisodeItem {
@@ -39,59 +50,153 @@ interface TmdbEpisodeItem {
 type TmdbFeedKey = 'trending' | 'popular' | 'top_rated';
 
 const FEED_OPTIONS: Array<{ key: TmdbFeedKey; label: string }> = [
-  { key: 'trending', label: 'الرائجة هذا الأسبوع' },
+  { key: 'trending', label: 'الرائجة والشائعة' },
   { key: 'popular', label: 'الأكثر شعبية' },
   { key: 'top_rated', label: 'الأعلى تقييماً' },
 ];
 
-const TMDB_TV_CACHE_PREFIX = 'aniverse_tmdb_tv_cache_v1_';
-const TMDB_TV_CACHE_TTL_MS = 10 * 60 * 1000;
+const TMDB_TV_CACHE_V2_PREFIX = 'aniverse_tmdb_tv_cache_v2_';
+const TMDB_TV_CACHE_V1_PREFIX = 'aniverse_tmdb_tv_cache_v1_';
+const TMDB_TV_CACHE_TTL_MS = 12 * 60 * 1000;
+const INITIAL_PAGES_BATCH = 6;
+const LOAD_MORE_PAGES_BATCH = 5;
 
-interface CachedTmdbFeed {
-  savedAt: number;
-  totalPages: number;
-  shows: TmdbTvItem[];
+function tvStorageKey(feedKey: TmdbFeedKey): string {
+  return `${TMDB_TV_CACHE_V3_PREFIX}${feedKey}`;
 }
 
-function readTmdbFeedCache(feedKey: TmdbFeedKey): CachedTmdbFeed | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = localStorage.getItem(`${TMDB_TV_CACHE_PREFIX}${feedKey}`);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<CachedTmdbFeed>;
-    if (!Array.isArray(parsed?.shows) || parsed.shows.length === 0) return null;
+function readTmdbFeedCache(feedKey: TmdbFeedKey) {
+  return readTmdbSectionCache<TmdbTvItem>(tvStorageKey(feedKey), [
+    `${TMDB_TV_CACHE_V2_PREFIX}${feedKey}_p1`,
+    `${TMDB_TV_CACHE_V1_PREFIX}${feedKey}`,
+  ]);
+}
+
+function mergeUniqueShows(existing: TmdbTvItem[], incoming: TmdbTvItem[]): TmdbTvItem[] {
+  const seen = new Set<number>();
+  const out: TmdbTvItem[] = [];
+  for (const item of existing) {
+    if (!item || !Number.isInteger(item.tmdbId) || seen.has(item.tmdbId)) continue;
+    seen.add(item.tmdbId);
+    out.push(item);
+  }
+  for (const item of incoming) {
+    if (!item || !Number.isInteger(item.tmdbId) || seen.has(item.tmdbId)) continue;
+    seen.add(item.tmdbId);
+    out.push(item);
+  }
+  return out;
+}
+
+function buildSynthesizedTvWork(
+  show: TmdbTvItem,
+  seasonNumber: number,
+  episodeNumber: number,
+  seasonEpisodes: TmdbEpisodeItem[],
+  seasonsCount: number,
+  overviewOverride: string,
+  genresOverride: string[]
+): { series: DubSeries; episode: DubEpisode } {
+  const safeId = `tmdb-tv-${show.tmdbId}`;
+  const finalGenres =
+    genresOverride.length > 0
+      ? genresOverride
+      : show.genres && show.genres.length > 0
+      ? show.genres
+      : ['دراما', 'مسلسل'];
+  const finalSynopsis = overviewOverride || show.overview || 'مسلسل تلفزيوني عبر TMDB وNexStream.';
+
+  const normalizedEps: DubEpisode[] =
+    seasonEpisodes.length > 0
+      ? seasonEpisodes.map((ep) => ({
+          id: `${safeId}-s${seasonNumber}e${ep.episodeNumber}`,
+          episodeNumber: ep.episodeNumber,
+          title: ep.name || `الحلقة ${ep.episodeNumber}`,
+          duration: ep.durationText || '45:00',
+          thumbnail: ep.stillUrl || show.backdropUrl || show.posterUrl,
+          videoUrl: '',
+          dubStudio: 'TMDB · NexStream HD',
+          voiceActors: [],
+          releaseDate: ep.airDate || show.releaseDate || '',
+          description: ep.overview || finalSynopsis,
+        }))
+      : [
+          {
+            id: `${safeId}-s${seasonNumber}e${episodeNumber}`,
+            episodeNumber,
+            title: `الموسم ${seasonNumber} · الحلقة ${episodeNumber}`,
+            duration: '45:00',
+            thumbnail: show.backdropUrl || show.posterUrl,
+            videoUrl: '',
+            dubStudio: 'TMDB · NexStream HD',
+            voiceActors: [],
+            releaseDate: show.releaseDate || '',
+            description: finalSynopsis,
+          },
+        ];
+
+  const selectedEp =
+    normalizedEps.find((e) => e.episodeNumber === episodeNumber) || normalizedEps[0];
+
+  const seasons = Array.from({ length: Math.max(1, seasonsCount) }, (_, idx) => {
+    const sNum = idx + 1;
+    const sEps = sNum === seasonNumber ? normalizedEps : [];
     return {
-      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : 0,
-      totalPages: typeof parsed.totalPages === 'number' ? Math.max(1, parsed.totalPages) : 1,
-      shows: parsed.shows,
+      id: `${safeId}-s${sNum}`,
+      seasonNumber: sNum,
+      title: `الموسم ${sNum}`,
+      episodesCount: sEps.length,
+      episodes: sEps,
     };
-  } catch {
-    return null;
-  }
+  });
+
+  const series: DubSeries = {
+    id: safeId,
+    tmdbId: show.tmdbId,
+    title: show.title,
+    originalTitle: show.originalTitle || show.title,
+    category: 'tv',
+    synopsis: finalSynopsis,
+    coverImage: show.posterUrl || show.backdropUrl,
+    bannerImage: show.backdropUrl || show.posterUrl,
+    director: 'TMDB',
+    episodesCount: normalizedEps.length,
+    rating: Number(show.voteAverage || 0),
+    genres: finalGenres,
+    dubStudio: 'TMDB · NexStream HD',
+    seasons,
+    episodes: normalizedEps,
+  };
+
+  return { series, episode: selectedEp };
 }
 
-function writeTmdbFeedCache(feedKey: TmdbFeedKey, shows: TmdbTvItem[], totalPages: number): void {
-  if (typeof window === 'undefined' || shows.length === 0) return;
-  try {
-    const payload: CachedTmdbFeed = {
-      savedAt: Date.now(),
-      totalPages: Math.max(1, totalPages),
-      shows: shows.slice(0, 40),
-    };
-    localStorage.setItem(`${TMDB_TV_CACHE_PREFIX}${feedKey}`, JSON.stringify(payload));
-  } catch {
-    // ignore storage quota errors
-  }
+interface TmdbTrendingTvSectionProps {
+  onPlayEpisode?: (episode: DubEpisode, series: DubSeries) => void;
 }
 
-export const TmdbTrendingTvSection: React.FC = () => {
+export const TmdbTrendingTvSection: React.FC<TmdbTrendingTvSectionProps> = ({
+  onPlayEpisode,
+}) => {
+  const sectionRef = useRef<HTMLElement>(null);
   const [feed, setFeed] = useState<TmdbFeedKey>('trending');
   const [searchInput, setSearchInput] = useState<string>('');
   const [activeQuery, setActiveQuery] = useState<string>('');
-  const [page, setPage] = useState<number>(1);
-  const [totalPages, setTotalPages] = useState<number>(1);
-  const [shows, setShows] = useState<TmdbTvItem[]>(() => readTmdbFeedCache('trending')?.shows || []);
-  const [loading, setLoading] = useState<boolean>(() => !(readTmdbFeedCache('trending')?.shows.length));
+  const [nextPage, setNextPage] = useState<number>(
+    () => readTmdbFeedCache('trending')?.nextPage || INITIAL_PAGES_BATCH + 1
+  );
+  const [totalPages, setTotalPages] = useState<number>(
+    () => readTmdbFeedCache('trending')?.totalPages || 1
+  );
+  const [hasMore, setHasMore] = useState<boolean>(
+    () => readTmdbFeedCache('trending')?.hasMore ?? true
+  );
+  const [shows, setShows] = useState<TmdbTvItem[]>(
+    () => readTmdbFeedCache('trending')?.items || []
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () => !(readTmdbFeedCache('trending')?.items.length)
+  );
   const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [tmdbConfigured, setTmdbConfigured] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -108,57 +213,96 @@ export const TmdbTrendingTvSection: React.FC = () => {
   const [enrichLoading, setEnrichLoading] = useState<boolean>(false);
   const [playerActive, setPlayerActive] = useState<boolean>(false);
 
+  const normalizeItems = (rawList: Array<Record<string, unknown>>): TmdbTvItem[] => {
+    return rawList
+      .filter((item) => {
+        const id = Number(item.tmdbId);
+        const isTv = !item.mediaType || item.mediaType === 'tv';
+        const genreIds = Array.isArray(item.genreIds)
+          ? item.genreIds.map((g) => Number(g))
+          : [];
+        const lang = String(item.originalLanguage || '').trim().toLowerCase();
+        const isJapaneseAnime = genreIds.includes(16) && lang === 'ja';
+        return Number.isInteger(id) && id > 0 && isTv && !isJapaneseAnime;
+      })
+      .map((item) => ({
+        tmdbId: Number(item.tmdbId),
+        mediaType: 'tv' as const,
+        title: String(item.title || item.originalTitle || '').trim(),
+        originalTitle: String(item.originalTitle || item.title || '').trim(),
+        overview: String(item.overview || '').trim(),
+        posterUrl: String(item.posterUrl || item.backdropUrl || ''),
+        backdropUrl: String(item.backdropUrl || item.posterUrl || ''),
+        releaseDate: String(item.releaseDate || ''),
+        voteAverage: Number(item.voteAverage || 0),
+        genres: Array.isArray(item.genres)
+          ? item.genres.map((g) => String(g)).filter(Boolean)
+          : [],
+        genreIds: Array.isArray(item.genreIds)
+          ? item.genreIds.map((g) => Number(g)).filter(Number.isFinite)
+          : [],
+        originalLanguage: String(item.originalLanguage || ''),
+      }))
+      .filter((item) => Boolean(item.title));
+  };
+
   const loadShows = useCallback(
     async (opts: {
       nextFeed: TmdbFeedKey;
       nextQuery: string;
-      nextPage: number;
-      append: boolean;
       signal?: AbortSignal;
     }) => {
       const trimmedQ = opts.nextQuery.trim();
-      const cachedFeed = !trimmedQ && opts.nextPage === 1 && !opts.append
-        ? readTmdbFeedCache(opts.nextFeed)
-        : null;
+      const cached = !trimmedQ ? readTmdbFeedCache(opts.nextFeed) : null;
 
-      if (opts.append) {
-        setLoadingMore(true);
-      } else if (!cachedFeed) {
-        setLoading(true);
-      } else {
-        setShows(cachedFeed.shows);
-        setTotalPages(cachedFeed.totalPages);
+      if (cached && cached.items.length > 0) {
+        setShows(cached.items);
+        setTotalPages(cached.totalPages);
+        setNextPage(cached.nextPage);
+        setHasMore(cached.hasMore);
         setLoading(false);
+      } else {
+        setLoading(true);
       }
       setErrorMsg(null);
       setUsingCacheNote(null);
 
-      // Serve fresh local cache immediately without unnecessary backend calls
-      if (cachedFeed && Date.now() - cachedFeed.savedAt < TMDB_TV_CACHE_TTL_MS) {
+      // Serve fresh expanded local cache immediately without redundant requests
+      if (
+        cached &&
+        cached.items.length >= 25 &&
+        Date.now() - cached.savedAt < TMDB_TV_CACHE_TTL_MS
+      ) {
         return;
       }
 
       try {
-        const url = trimmedQ
-          ? `/api/tmdb/search?type=tv&query=${encodeURIComponent(trimmedQ)}`
-          : `/api/tmdb/discover?category=tv&feed=${encodeURIComponent(opts.nextFeed)}&page=${opts.nextPage}`;
+        const params = new URLSearchParams({
+          category: 'tv',
+          feed: opts.nextFeed,
+          page: '1',
+          pages: String(trimmedQ ? 2 : INITIAL_PAGES_BATCH),
+        });
+        if (trimmedQ) {
+          params.set('query', trimmedQ);
+        }
 
-        const res = await fetch(url, { signal: opts.signal });
+        const res = await fetch(`/api/tmdb/discover?${params.toString()}`, {
+          signal: opts.signal,
+        });
         const data = await res.json().catch(() => null);
 
         if (!res.ok || !data?.ok) {
-          if (cachedFeed) {
+          if (cached) {
             setUsingCacheNote('تم عرض المسلسلات المحفوظة مؤقتاً بسبب تعذّر تحديث TMDB حالياً.');
           } else {
-            setErrorMsg('تعذّر جلب قائمة المسلسلات من TMDB حالياً.');
-            if (!opts.append) setShows([]);
+            setUsingCacheNote('تعذّر تحديث القائمة حالياً؛ تم الاحتفاظ بآخر مسلسلات معروضة.');
           }
           return;
         }
 
         if (data.configured === false) {
           setTmdbConfigured(false);
-          if (!cachedFeed) setShows([]);
           return;
         }
 
@@ -169,74 +313,124 @@ export const TmdbTrendingTvSection: React.FC = () => {
           ? data.items
           : [];
 
-        const normalized: TmdbTvItem[] = rawList
-          .filter((item) => {
-            const id = Number(item.tmdbId);
-            const isTv = !item.mediaType || item.mediaType === 'tv';
-            return Number.isInteger(id) && id > 0 && isTv;
-          })
-          .map((item) => ({
-            tmdbId: Number(item.tmdbId),
-            title: String(item.title || item.originalTitle || '').trim(),
-            originalTitle: String(item.originalTitle || item.title || '').trim(),
-            overview: String(item.overview || '').trim(),
-            posterUrl: String(item.posterUrl || item.backdropUrl || ''),
-            backdropUrl: String(item.backdropUrl || item.posterUrl || ''),
-            releaseDate: String(item.releaseDate || ''),
-            voteAverage: Number(item.voteAverage || 0),
-            genres: Array.isArray(item.genres)
-              ? item.genres.map((g) => String(g)).filter(Boolean)
-              : [],
-          }))
-          .filter((item) => Boolean(item.title));
+        const normalized = mergeUniqueShows([], normalizeItems(rawList));
 
-        if (normalized.length === 0 && cachedFeed) {
-          setUsingCacheNote('تم الاحتفاظ بآخر قائمة محفوظة لأن TMDB أعاد نتيجة فارغة مؤقتاً.');
+        if (normalized.length === 0) {
+          if (cached) {
+            setUsingCacheNote('تم الاحتفاظ بآخر قائمة محفوظة لأن TMDB أعاد نتيجة فارغة مؤقتاً.');
+            return;
+          }
+          if (trimmedQ) {
+            setShows([]);
+            setTotalPages(1);
+            setHasMore(false);
+          } else {
+            setUsingCacheNote('لم يُعثر على نتائج إضافية حالياً؛ تم الإبقاء على القائمة الحالية.');
+          }
           return;
         }
 
-        if (opts.append) {
-          setShows((prev) => {
-            const seen = new Set(prev.map((s) => s.tmdbId));
-            const uniqueNew = normalized.filter((s) => !seen.has(s.tmdbId));
-            return [...prev, ...uniqueNew];
-          });
-        } else {
-          setShows(normalized);
-        }
+        const nextTotalPages = Math.max(1, Math.min(500, Number(data.totalPages || 1)));
+        const computedNextPage = Math.max(
+          2,
+          Number(data.nextPage || (trimmedQ ? 3 : INITIAL_PAGES_BATCH + 1))
+        );
+        const computedHasMore =
+          typeof data.hasMore === 'boolean'
+            ? data.hasMore
+            : computedNextPage <= nextTotalPages;
 
-        const nextTotalPages = trimmedQ ? 1 : Math.max(1, Number(data.totalPages || 1));
-        setPage(opts.nextPage);
+        setShows((prev) =>
+          trimmedQ || !cached ? normalized : mergeUniqueShows(normalized, prev)
+        );
         setTotalPages(nextTotalPages);
+        setNextPage(computedNextPage);
+        setHasMore(computedHasMore);
 
-        if (!trimmedQ && opts.nextPage === 1 && !opts.append && normalized.length > 0) {
-          writeTmdbFeedCache(opts.nextFeed, normalized, nextTotalPages);
+        if (!trimmedQ) {
+          compactAndSaveTmdbSectionCache(tvStorageKey(opts.nextFeed), normalized, {
+            totalPages: nextTotalPages,
+            nextPage: computedNextPage,
+            hasMore: computedHasMore,
+          });
         }
         if (data.stale) {
           setUsingCacheNote('يتم عرض نسخة مخبأة مؤقتاً من الخادم لحين استقرار الاتصال بـ TMDB.');
         }
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') return;
-        if (cachedFeed) {
+        if (cached) {
           setUsingCacheNote('تم عرض المسلسلات المحفوظة مؤقتاً بسبب بطء أو انقطاع الاتصال.');
         } else {
-          setErrorMsg('حدث خطأ أثناء الاتصال بالخادم لجلب مسلسلات TMDB.');
+          setErrorMsg('تعذّر تحديث القائمة من TMDB حالياً مع الإبقاء على البيانات المحفوظة.');
         }
       } finally {
         setLoading(false);
-        setLoadingMore(false);
       }
     },
     []
   );
+
+  const handleLoadMore = async () => {
+    if (loadingMore || !hasMore) return;
+    setLoadingMore(true);
+    setUsingCacheNote(null);
+
+    const trimmedQ = activeQuery.trim();
+    const batchPages = trimmedQ ? 2 : LOAD_MORE_PAGES_BATCH;
+
+    try {
+      const params = new URLSearchParams({
+        category: 'tv',
+        feed,
+        page: String(nextPage),
+        pages: String(batchPages),
+      });
+      if (trimmedQ) {
+        params.set('query', trimmedQ);
+      }
+
+      const res = await fetch(`/api/tmdb/discover?${params.toString()}`);
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.ok || !Array.isArray(data.results)) {
+        setUsingCacheNote('تعذّر تحميل دفعة إضافية الآن؛ يمكنك المحاولة مجدداً.');
+        return;
+      }
+
+      const incoming = normalizeItems(data.results as Array<Record<string, unknown>>);
+      const nextTotalPages = Math.max(totalPages, Math.min(500, Number(data.totalPages || 1)));
+      const computedNextPage = Math.max(nextPage + batchPages, Number(data.nextPage || nextPage + batchPages));
+      const computedHasMore =
+        typeof data.hasMore === 'boolean'
+          ? data.hasMore
+          : computedNextPage <= nextTotalPages && incoming.length > 0;
+
+      setShows((prev) => {
+        const merged = mergeUniqueShows(prev, incoming);
+        if (!trimmedQ) {
+          compactAndSaveTmdbSectionCache(tvStorageKey(feed), merged, {
+            totalPages: nextTotalPages,
+            nextPage: computedNextPage,
+            hasMore: computedHasMore,
+          });
+        }
+        return merged;
+      });
+      setTotalPages(nextTotalPages);
+      setNextPage(computedNextPage);
+      setHasMore(computedHasMore);
+    } catch {
+      setUsingCacheNote('تعذّر تحميل دفعة إضافية حالياً مع الحفاظ على المسلسلات المعروضة.');
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   useEffect(() => {
     const controller = new AbortController();
     void loadShows({
       nextFeed: feed,
       nextQuery: activeQuery,
-      nextPage: 1,
-      append: false,
       signal: controller.signal,
     });
     return () => controller.abort();
@@ -318,6 +512,21 @@ export const TmdbTrendingTvSection: React.FC = () => {
     setPlayerActive(false);
   };
 
+  const handleOpenInFullPlayer = (epNum: number) => {
+    if (!selectedShow || !onPlayEpisode) return;
+    const { series, episode } = buildSynthesizedTvWork(
+      selectedShow,
+      selectedSeason,
+      epNum,
+      seasonEpisodes,
+      seasonsCount,
+      showOverview,
+      showGenres
+    );
+    setSelectedShow(null);
+    onPlayEpisode(episode, series);
+  };
+
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setActiveQuery(searchInput.trim());
@@ -326,26 +535,34 @@ export const TmdbTrendingTvSection: React.FC = () => {
   const activeEpisodeObj = seasonEpisodes.find((ep) => ep.episodeNumber === selectedEpisode);
 
   return (
-    <section className="space-y-6 pt-8 border-t border-white/20" dir="rtl">
+    <section
+      id="tmdb-trending-tv-section"
+      ref={sectionRef}
+      className="space-y-6 pt-8 border-t border-white/20"
+      dir="rtl"
+    >
       {/* Header & Search */}
       <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-white/20 pb-5">
         <div>
-          <div className="flex items-center gap-2 text-xs font-bold text-sky-100 tracking-wider mb-1">
-            <Flame className="w-4 h-4 text-sky-200" />
-            <span>استكشاف تلقائي من TMDB · بث عبر NexStream</span>
+          <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-sky-100 tracking-wider mb-1">
+            <Flame className="w-4 h-4 text-sky-200 shrink-0" />
+            <span>استكشاف تلقائي من مسارات المسلسلات في TMDB · بث عبر NexStream</span>
+            <span className="px-2.5 py-0.5 rounded-full glass-pill text-[10px] font-mono tabular-nums whitespace-nowrap shrink-0">
+              {shows.length} مسلسل محمّل
+            </span>
           </div>
           <h2 className="text-2xl sm:text-3xl font-black text-white flex items-center gap-2">
-            <Tv className="w-6 h-6 text-sky-100" />
+            <Tv className="w-6 h-6 text-sky-100 shrink-0" />
             <span>
-              {activeQuery ? `نتائج البحث في TMDB: «${activeQuery}»` : 'مسلسلات رائجة من TMDB'}
+              {activeQuery ? `نتائج البحث في TMDB: «${activeQuery}»` : 'مكتبة المسلسلات الشاملة (TMDB)'}
             </span>
           </h2>
           <p className="text-xs sm:text-sm text-sky-50/85 mt-1 max-w-2xl leading-relaxed">
-            قائمة محدثة تلقائياً من TMDB مع بحث فوري وتشغيل مباشر للحلقات والمواسم عبر مشغّل NexStream دون التأثير على المسلسلات المضافة يدوياً أو روابط Google Drive.
+            قائمة موسّعة تجمع أشهر المسلسلات الرائجة والأعلى تقييماً عبر صفحات متعددة من TMDB مع كاش محلي وخادمي يمنع فقدان العرض، وتشغيل مباشر للحلقات والمواسم عبر مشغّل NexStream.
           </p>
         </div>
 
-        <form onSubmit={handleSearchSubmit} className="flex items-center gap-2 w-full lg:w-auto">
+        <form onSubmit={handleSearchSubmit} className="flex items-center gap-2 w-full lg:w-auto shrink-0">
           <div className="relative flex-1 lg:w-72">
             <Search className="w-4 h-4 text-sky-100/75 absolute top-1/2 right-3 -translate-y-1/2" />
             <input
@@ -371,7 +588,7 @@ export const TmdbTrendingTvSection: React.FC = () => {
           </div>
           <button
             type="submit"
-            className="px-4 py-2.5 rounded-xl bg-white hover:bg-sky-50 text-[#1b3268] text-xs font-black cursor-pointer shrink-0 transition-colors shadow-sm"
+            className="px-4 py-2.5 rounded-xl bg-white hover:bg-sky-50 text-[#1b3268] text-xs font-black cursor-pointer whitespace-nowrap shrink-0 transition-colors shadow-sm"
           >
             بحث
           </button>
@@ -385,7 +602,9 @@ export const TmdbTrendingTvSection: React.FC = () => {
             <button
               key={opt.key}
               type="button"
-              onClick={() => setFeed(opt.key)}
+              onClick={() => {
+                setFeed(opt.key);
+              }}
               className={`px-3.5 py-2 rounded-full text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
                 feed === opt.key
                   ? 'bg-white text-[#1b3268] border-white shadow'
@@ -421,7 +640,7 @@ export const TmdbTrendingTvSection: React.FC = () => {
         </div>
       )}
 
-      {/* Error State */}
+      {/* Non-blocking Error Notice */}
       {errorMsg && tmdbConfigured && !loading && (
         <div className="p-4 rounded-2xl glass-azure-panel text-white text-xs font-bold flex items-center gap-2">
           <AlertCircle className="w-4 h-4 text-sky-100 shrink-0" />
@@ -433,7 +652,7 @@ export const TmdbTrendingTvSection: React.FC = () => {
       {loading && (
         <div className="py-12 flex flex-col items-center justify-center gap-3 text-sky-100">
           <Loader2 className="w-7 h-7 text-white animate-spin" />
-          <span className="text-xs font-bold">جاري تحميل المسلسلات من TMDB...</span>
+          <span className="text-xs font-bold">جاري تجميع دفعة كبيرة من المسلسلات من TMDB...</span>
         </div>
       )}
 
@@ -484,7 +703,9 @@ export const TmdbTrendingTvSection: React.FC = () => {
                   </div>
 
                   <div className="absolute bottom-1.5 right-1.5 left-1.5 flex items-center justify-between text-[9px] sm:text-[10px] font-mono text-white">
-                    <span className="whitespace-nowrap shrink-0">{show.releaseDate ? show.releaseDate.slice(0, 4) : 'TMDB'}</span>
+                    <span className="whitespace-nowrap shrink-0">
+                      {show.releaseDate ? show.releaseDate.slice(0, 4) : 'TMDB'}
+                    </span>
                     <span className="px-1.5 py-0.5 rounded glass-pill text-white font-bold whitespace-nowrap shrink-0">
                       NexStream
                     </span>
@@ -505,26 +726,33 @@ export const TmdbTrendingTvSection: React.FC = () => {
             ))}
           </div>
 
-          {!activeQuery && page < totalPages && (
-            <div className="flex justify-center">
+          {/* Load More Batch Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-white/20">
+            <div className="text-xs font-bold text-white/90 tabular-nums whitespace-nowrap shrink-0">
+              المعروض حالياً: {shows.length} مسلسل
+            </div>
+
+            {hasMore && (
               <button
                 type="button"
                 disabled={loadingMore}
-                onClick={() =>
-                  void loadShows({
-                    nextFeed: feed,
-                    nextQuery: '',
-                    nextPage: page + 1,
-                    append: true,
-                  })
-                }
-                className="px-6 py-2.5 rounded-full glass-pill glass-pill-hover text-white text-xs font-bold flex items-center gap-2 cursor-pointer disabled:opacity-50"
+                onClick={handleLoadMore}
+                className="px-5 py-2.5 rounded-full bg-white hover:bg-sky-50 disabled:opacity-65 text-[#1b3268] text-xs font-black flex items-center gap-2 cursor-pointer disabled:cursor-wait shadow-md transition-all whitespace-nowrap shrink-0"
               >
-                {loadingMore && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <span>{loadingMore ? 'جاري التحميل...' : 'عرض المزيد من المسلسلات'}</span>
+                {loadingMore ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>جاري تحميل دفعة إضافية...</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="w-4 h-4" />
+                    <span>تحميل المزيد من المسلسلات</span>
+                  </>
+                )}
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
 
@@ -571,23 +799,37 @@ export const TmdbTrendingTvSection: React.FC = () => {
             <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 space-y-6">
               {/* Embedded NexStream Player (activated when clicking Play or an episode) */}
               {playerActive && (
-                <NexstreamTvSection
-                  tmdbId={selectedShow.tmdbId}
-                  mediaType="tv"
-                  seriesTitle={selectedShow.title}
-                  seriesOriginalTitle={selectedShow.originalTitle}
-                  category="tv"
-                  seasonNumber={selectedSeason}
-                  episodeNumber={selectedEpisode}
-                  episodeTitle={activeEpisodeObj?.name}
-                  hasDefinedEpisodes={seasonEpisodes.length > 0}
-                  definedSeasonsCount={seasonsCount}
-                  onChangeSeason={(nextSeason) => {
-                    setSelectedSeason(nextSeason);
-                    setSelectedEpisode(1);
-                  }}
-                  onChangeEpisode={(nextEp) => setSelectedEpisode(nextEp)}
-                />
+                <div className="space-y-3">
+                  <NexstreamTvSection
+                    tmdbId={selectedShow.tmdbId}
+                    mediaType="tv"
+                    seriesTitle={selectedShow.title}
+                    seriesOriginalTitle={selectedShow.originalTitle}
+                    category="tv"
+                    seasonNumber={selectedSeason}
+                    episodeNumber={selectedEpisode}
+                    episodeTitle={activeEpisodeObj?.name}
+                    hasDefinedEpisodes={seasonEpisodes.length > 0}
+                    definedSeasonsCount={seasonsCount}
+                    onChangeSeason={(nextSeason) => {
+                      setSelectedSeason(nextSeason);
+                      setSelectedEpisode(1);
+                    }}
+                    onChangeEpisode={(nextEp) => setSelectedEpisode(nextEp)}
+                  />
+                  {onPlayEpisode && (
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenInFullPlayer(selectedEpisode)}
+                        className="px-4 py-2 rounded-full glass-pill glass-pill-hover text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                      >
+                        <Tv className="w-3.5 h-3.5" />
+                        <span>فتح في المشغّل الكامل (بث للتلفاز · Watch Party)</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
 
               {/* Hero Summary (compact when player is active) */}
@@ -604,13 +846,15 @@ export const TmdbTrendingTvSection: React.FC = () => {
                   <div className="flex-1 space-y-3 text-right">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-sky-100/90">
                       {selectedShow.voteAverage > 0 && (
-                        <span className="font-mono text-white font-bold flex items-center gap-1 tabular-nums">
+                        <span className="font-mono text-white font-bold flex items-center gap-1 tabular-nums whitespace-nowrap shrink-0">
                           <Star className="w-3.5 h-3.5 fill-white text-white" />
                           <span>{selectedShow.voteAverage.toFixed(1)}</span>
                         </span>
                       )}
                       {selectedShow.releaseDate && (
-                        <span className="font-mono">{selectedShow.releaseDate.slice(0, 4)}</span>
+                        <span className="font-mono whitespace-nowrap shrink-0">
+                          {selectedShow.releaseDate.slice(0, 4)}
+                        </span>
                       )}
                       <span className="font-mono tabular-nums whitespace-nowrap shrink-0">
                         {seasonsCount} {seasonsCount === 1 ? 'موسم' : 'مواسم'}
@@ -627,17 +871,28 @@ export const TmdbTrendingTvSection: React.FC = () => {
                       {showOverview || 'لا يتوفر وصف عربي لهذا المسلسل حالياً.'}
                     </p>
 
-                    <div className="pt-2">
+                    <div className="pt-2 flex flex-wrap items-center gap-2.5">
                       <button
                         type="button"
                         onClick={() => setPlayerActive(true)}
-                        className="px-5 py-2.5 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] font-black text-xs sm:text-sm flex items-center gap-2 shadow-lg cursor-pointer transition-colors"
+                        className="px-5 py-2.5 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] font-black text-xs sm:text-sm flex items-center gap-2 shadow-lg cursor-pointer transition-colors whitespace-nowrap shrink-0"
                       >
                         <Globe className="w-4 h-4" />
                         <span>
                           تشغيل الموسم {selectedSeason} · الحلقة {selectedEpisode} عبر NexStream
                         </span>
                       </button>
+
+                      {onPlayEpisode && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenInFullPlayer(selectedEpisode)}
+                          className="px-4 py-2.5 rounded-full glass-pill glass-pill-hover text-white font-bold text-xs sm:text-sm flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Tv className="w-4 h-4" />
+                          <span>المشغّل الكامل + بث للتلفاز</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -754,7 +1009,7 @@ export const TmdbTrendingTvSection: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setPlayerActive(true)}
-                    className="px-3.5 py-1.5 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] font-bold text-xs cursor-pointer shadow-sm"
+                    className="px-3.5 py-1.5 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] font-bold text-xs cursor-pointer shadow-sm whitespace-nowrap shrink-0"
                   >
                     فتح المشغّل واختيار الحلقة
                   </button>

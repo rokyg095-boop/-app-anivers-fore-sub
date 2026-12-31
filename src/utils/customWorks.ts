@@ -1,3 +1,4 @@
+import bundledCustomWorks from '../data/savedCustomWorks.json';
 import {
   collection,
   deleteDoc,
@@ -180,9 +181,23 @@ function writeLocalCustomWorks(data: Record<string, CustomWorkRecord>): void {
   }
 }
 
-let inMemoryCustomWorks: Record<string, CustomWorkRecord> = readLocalCustomWorks();
+function sanitizeBundledWorks(raw: unknown): Record<string, CustomWorkRecord> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, CustomWorkRecord> = {};
+  for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object') continue;
+    out[id] = docDataToCustomWork(id, value as Record<string, unknown>);
+  }
+  return out;
+}
+
+let inMemoryCustomWorks: Record<string, CustomWorkRecord> = {
+  ...sanitizeBundledWorks(bundledCustomWorks),
+  ...readLocalCustomWorks(),
+};
 let lastSyncedAtMs: number | null = readLocalMeta().lastSyncedAt;
 let inFlightSyncPromise: Promise<Record<string, CustomWorkRecord>> | null = null;
+let lastMirroredPayloadKey = '';
 
 function countTvRecords(records: Record<string, CustomWorkRecord>): number {
   let count = 0;
@@ -530,8 +545,64 @@ export function buildDubSeriesFromCustomWork(work: CustomWorkRecord): DubSeries 
   };
 }
 
+async function fetchServerCustomWorksMirror(): Promise<Record<string, CustomWorkRecord> | null> {
+  if (typeof window === 'undefined') return null;
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 4500);
+    const res = await fetch('/api/custom-works', {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    }).finally(() => window.clearTimeout(timer));
+    if (!res.ok) return null;
+    const json = (await res.json()) as { ok?: boolean; works?: unknown };
+    if (!json?.ok || !json.works || typeof json.works !== 'object') return null;
+    return sanitizeBundledWorks(json.works);
+  } catch {
+    return null;
+  }
+}
+
+async function mirrorCustomWorksToServerIfAdmin(
+  works: Record<string, CustomWorkRecord>,
+  allowEmpty = false
+): Promise<void> {
+  if (typeof window === 'undefined') return;
+  const user = auth.currentUser;
+  if (!user || !isVerifiedAdminUser(user)) return;
+
+  const workIds = Object.keys(works).sort();
+  if (workIds.length === 0 && !allowEmpty) return;
+
+  const signature = workIds.map((id) => `${id}:${works[id]?.updatedAt || ''}`).join('|');
+  if (signature === lastMirroredPayloadKey) return;
+
+  try {
+    const idToken = await user.getIdToken();
+    const compacted: Record<string, CustomWorkRecord> = {};
+    for (const [id, rec] of Object.entries(works)) {
+      compacted[id] = compactRecordForMirror(rec);
+    }
+    const res = await fetch('/api/custom-works/sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ works: compacted, allowEmpty }),
+    });
+    if (res.ok) {
+      lastMirroredPayloadKey = signature;
+    }
+  } catch {
+    // Non-blocking best-effort server mirror
+  }
+}
+
 export interface SyncCustomWorksOptions {
   forceRefresh?: boolean;
+  includeFirestore?: boolean;
 }
 
 export async function syncCustomWorksFromCloud(
@@ -539,19 +610,28 @@ export async function syncCustomWorksFromCloud(
 ): Promise<Record<string, CustomWorkRecord>> {
   if (typeof window === 'undefined') return inMemoryCustomWorks;
   const forceRefresh = Boolean(options.forceRefresh);
+  const includeFirestore = Boolean(options.includeFirestore);
   const now = Date.now();
-  const hasCachedData = Object.keys(inMemoryCustomWorks).length > 0;
+  const bundled = sanitizeBundledWorks(bundledCustomWorks);
+  const localWorks = readLocalCustomWorks();
+
+  // Always ensure bundled + localWorks are retained in memory first (never drop cached series).
+  inMemoryCustomWorks = {
+    ...bundled,
+    ...inMemoryCustomWorks,
+    ...localWorks,
+  };
 
   if (
     !forceRefresh &&
-    hasCachedData &&
+    !includeFirestore &&
     lastSyncedAtMs !== null &&
     now - lastSyncedAtMs < CUSTOM_WORKS_CACHE_TTL_MS
   ) {
     updateSyncStatus({
       state: 'ok',
       errorCode: undefined,
-      fromCache: true,
+      fromCache: Object.keys(inMemoryCustomWorks).length > 0,
       messageAr: '',
     });
     return inMemoryCustomWorks;
@@ -561,11 +641,49 @@ export async function syncCustomWorksFromCloud(
     return inFlightSyncPromise;
   }
 
+  // Default path (boot / page refresh / navigation): ONLY read local + bundled + server mirror (/api/custom-works).
+  // Zero automatic Firestore reads on page open/refresh so daily quota exhaustion can never hide TV series.
+  if (!includeFirestore) {
+    const runServerOnly = (async () => {
+      const serverWorks = await fetchServerCustomWorksMirror();
+      const merged: Record<string, CustomWorkRecord> = {
+        ...bundled,
+        ...inMemoryCustomWorks,
+        ...localWorks,
+        ...(serverWorks || {}),
+      };
+      inMemoryCustomWorks = merged;
+      lastSyncedAtMs = Date.now();
+      writeLocalCustomWorks(merged);
+      writeLocalMeta(lastSyncedAtMs);
+
+      if (isVerifiedAdminUser(auth.currentUser) && Object.keys(merged).length > 0) {
+        void mirrorCustomWorksToServerIfAdmin(merged);
+      }
+
+      updateSyncStatus({
+        state: 'ok',
+        errorCode: undefined,
+        lastSyncedAt: lastSyncedAtMs,
+        fromCache: !serverWorks,
+        messageAr: '',
+      });
+      emitCustomWorksUpdated();
+      return inMemoryCustomWorks;
+    })();
+
+    inFlightSyncPromise = runServerOnly.finally(() => {
+      inFlightSyncPromise = null;
+    });
+    return inFlightSyncPromise;
+  }
+
+  // Manual Admin-triggered Firestore sync
   updateSyncStatus({
     state: 'loading',
     lastAttemptAt: now,
     errorCode: undefined,
-    messageAr: 'جاري تحديث قائمة المسلسلات والأعمال...',
+    messageAr: 'جاري مزامنة قائمة المسلسلات والأعمال من السحابة يدوياً...',
   });
   emitCustomWorksUpdated();
 
@@ -576,79 +694,164 @@ export async function syncCustomWorksFromCloud(
   );
 
   const run = (async () => {
-    try {
-      const snap = await withSyncTimeout(getDocs(q), CUSTOM_WORKS_TIMEOUT_MS);
+    const [cloudOutcome, serverOutcome] = await Promise.allSettled([
+      withSyncTimeout(getDocs(q), CUSTOM_WORKS_TIMEOUT_MS),
+      fetchServerCustomWorksMirror(),
+    ]);
+
+    const serverWorks =
+      serverOutcome.status === 'fulfilled' && serverOutcome.value ? serverOutcome.value : null;
+
+    if (cloudOutcome.status === 'fulfilled') {
       const cloudWorks: Record<string, CustomWorkRecord> = {};
-      snap.forEach((docSnap) => {
+      cloudOutcome.value.forEach((docSnap) => {
         cloudWorks[docSnap.id] = docDataToCustomWork(docSnap.id, docSnap.data());
       });
 
-      const cloudCount = Object.keys(cloudWorks).length;
-      const isAdmin = isVerifiedAdminUser(auth.currentUser);
+      const mergedWorks: Record<string, CustomWorkRecord> = {
+        ...bundled,
+        ...inMemoryCustomWorks,
+        ...(serverWorks || {}),
+        ...cloudWorks,
+      };
 
-      // Never wipe non-empty local/memory cache when a visitor receives an unexpected empty snapshot.
-      if (cloudCount === 0 && hasCachedData && !isAdmin) {
-        updateSyncStatus({
-          state: 'stale_cache',
-          errorCode: 'empty_cloud_snapshot',
-          fromCache: true,
-          messageAr:
-            'تم عرض النسخة المحفوظة محلياً لأن الخادم أعاد قائمة فارغة مؤقتاً.',
-        });
-        emitCustomWorksUpdated();
-        return inMemoryCustomWorks;
-      }
-
-      inMemoryCustomWorks = cloudWorks;
+      inMemoryCustomWorks = mergedWorks;
       lastSyncedAtMs = Date.now();
-      writeLocalCustomWorks(cloudWorks);
+      writeLocalCustomWorks(mergedWorks);
       writeLocalMeta(lastSyncedAtMs);
 
-      const tvCount = countTvRecords(cloudWorks);
-      if (cloudCount === 0 || tvCount === 0) {
-        updateSyncStatus({
-          state: 'empty_cloud',
-          errorCode: undefined,
-          lastSyncedAt: lastSyncedAtMs,
-          fromCache: false,
-          messageAr:
-            cloudCount === 0
-              ? 'لا توجد أعمال منشورة في قاعدة البيانات حالياً — قد تكون المسلسلات محفوظة محلياً في المعاينة أو لم يُنشر آخر تحديث بعد.'
-              : 'تم الاتصال بقاعدة البيانات بنجاح، لكن لا توجد مسلسلات محفوظة ضمن تصنيف المسلسلات (tv).',
-        });
-      } else {
-        updateSyncStatus({
-          state: 'ok',
-          errorCode: undefined,
-          lastSyncedAt: lastSyncedAtMs,
-          fromCache: false,
-          messageAr: '',
-        });
+      if (isVerifiedAdminUser(auth.currentUser) && Object.keys(mergedWorks).length > 0) {
+        void mirrorCustomWorksToServerIfAdmin(mergedWorks);
       }
 
-      emitCustomWorksUpdated();
-      return inMemoryCustomWorks;
-    } catch (error) {
-      const classified = classifyCloudSyncError(error);
-      console.warn('Custom works cloud sync skipped or failed:', error);
       updateSyncStatus({
-        state: classified.state,
-        errorCode: classified.errorCode,
-        fromCache: Object.keys(inMemoryCustomWorks).length > 0,
-        messageAr:
-          Object.keys(inMemoryCustomWorks).length > 0
-            ? `${classified.messageAr} تم الاحتفاظ بالنسخة المحفوظة محلياً.`
-            : classified.messageAr,
+        state: 'ok',
+        errorCode: undefined,
+        lastSyncedAt: lastSyncedAtMs,
+        fromCache: false,
+        messageAr: '',
       });
       emitCustomWorksUpdated();
       return inMemoryCustomWorks;
-    } finally {
-      inFlightSyncPromise = null;
     }
+
+    // Firestore manual sync hit quota/timeout/error: keep ALL cached/local/server TV works untouched!
+    const error = cloudOutcome.reason;
+    const classified = classifyCloudSyncError(error);
+    console.warn('Manual custom works cloud sync fell back safely to local/server cache:', error);
+
+    const mergedFallback: Record<string, CustomWorkRecord> = {
+      ...bundled,
+      ...inMemoryCustomWorks,
+      ...(serverWorks || {}),
+    };
+    inMemoryCustomWorks = mergedFallback;
+    lastSyncedAtMs = Date.now();
+    writeLocalCustomWorks(mergedFallback);
+    writeLocalMeta(lastSyncedAtMs);
+
+    updateSyncStatus({
+      state: serverWorks && Object.keys(serverWorks).length > 0 ? 'ok' : classified.state,
+      errorCode: classified.errorCode,
+      fromCache: Object.keys(mergedFallback).length > 0,
+      messageAr: '',
+    });
+    emitCustomWorksUpdated();
+    return inMemoryCustomWorks;
   })();
 
-  inFlightSyncPromise = run;
-  return run;
+  inFlightSyncPromise = run.finally(() => {
+    inFlightSyncPromise = null;
+  });
+  return inFlightSyncPromise;
+}
+
+export async function syncAllLocalCustomWorksToCloudAndServer(): Promise<{
+  totalLocal: number;
+  cloudSyncedCount: number;
+  serverMirrored: boolean;
+  cloudError?: string;
+}> {
+  const user = auth.currentUser;
+  if (!user || !isVerifiedAdminUser(user)) {
+    return { totalLocal: 0, cloudSyncedCount: 0, serverMirrored: false };
+  }
+
+  const allWorks = {
+    ...sanitizeBundledWorks(bundledCustomWorks),
+    ...inMemoryCustomWorks,
+    ...readLocalCustomWorks(),
+  };
+  inMemoryCustomWorks = allWorks;
+  const entries = Object.values(allWorks);
+  let serverMirrored = false;
+
+  if (entries.length > 0) {
+    try {
+      const idToken = await user.getIdToken();
+      const compacted: Record<string, CustomWorkRecord> = {};
+      for (const [id, rec] of Object.entries(allWorks)) {
+        compacted[id] = compactRecordForMirror(rec);
+      }
+      const res = await fetch('/api/custom-works/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ works: compacted, allowEmpty: false }),
+      });
+      serverMirrored = res.ok;
+    } catch {
+      serverMirrored = false;
+    }
+  }
+
+  let cloudSyncedCount = 0;
+  let cloudError: string | undefined;
+  try {
+    const q = query(
+      collection(db, CUSTOM_WORKS_COLLECTION),
+      where('isPublic', '==', true),
+      limit(CUSTOM_WORKS_QUERY_LIMIT)
+    );
+    const snap = await withSyncTimeout(getDocs(q), CUSTOM_WORKS_TIMEOUT_MS);
+    const existingIds = new Set<string>();
+    snap.forEach((docSnap) => existingIds.add(docSnap.id));
+
+    for (const work of entries) {
+      if (!existingIds.has(work.workId) && VALID_ID_REGEX.test(work.workId)) {
+        await setDoc(doc(db, CUSTOM_WORKS_COLLECTION, work.workId), {
+          workId: work.workId,
+          category: work.category,
+          title: truncateUtf8(work.title, 200),
+          originalTitle: truncateUtf8(work.originalTitle || '', 200),
+          coverImage: truncateUtf8(work.coverImage || '', 400000),
+          bannerImage: truncateUtf8(work.bannerImage || work.coverImage || '', 400000),
+          genres: Array.isArray(work.genres) && work.genres.length > 0 ? work.genres : ['دراما'],
+          dubStudio: truncateUtf8(work.dubStudio || 'إضافة المالك', 120),
+          rating: typeof work.rating === 'number' ? work.rating : 9.0,
+          seasonsCount: Math.max(1, work.seasonsCount || 1),
+          episodesCount: Math.max(1, work.episodesCount || 1),
+          synopsis: truncateUtf8(work.synopsis || '', 4000),
+          isPublic: true,
+          updatedByUid: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        cloudSyncedCount += 1;
+      }
+    }
+  } catch (err) {
+    cloudError = err instanceof Error ? err.message : String(err);
+  }
+
+  return {
+    totalLocal: entries.length,
+    cloudSyncedCount,
+    serverMirrored,
+    cloudError,
+  };
 }
 
 export function attachCustomWorksRealtimeListener(): () => void {
@@ -686,6 +889,10 @@ export function attachCustomWorksRealtimeListener(): () => void {
       lastSyncedAtMs = Date.now();
       writeLocalCustomWorks(cloudWorks);
       writeLocalMeta(lastSyncedAtMs);
+
+      if (isAdmin && cloudCount > 0) {
+        void mirrorCustomWorksToServerIfAdmin(cloudWorks);
+      }
 
       const tvCount = countTvRecords(cloudWorks);
       updateSyncStatus({
@@ -836,6 +1043,7 @@ export async function saveCustomWorkToCloud(
     [workId]: savedRecord,
   };
   writeLocalCustomWorks(inMemoryCustomWorks);
+  void mirrorCustomWorksToServerIfAdmin(inMemoryCustomWorks, true);
   window.dispatchEvent(new CustomEvent(CUSTOM_WORKS_UPDATED_EVENT));
   window.dispatchEvent(new CustomEvent(SOURCES_UPDATED_EVENT));
 
@@ -859,6 +1067,7 @@ export async function deleteCustomWorkFromCloud(workId: string): Promise<void> {
   delete next[workId];
   inMemoryCustomWorks = next;
   writeLocalCustomWorks(next);
+  void mirrorCustomWorksToServerIfAdmin(next, true);
   window.dispatchEvent(new CustomEvent(CUSTOM_WORKS_UPDATED_EVENT));
   window.dispatchEvent(new CustomEvent(SOURCES_UPDATED_EVENT));
 }

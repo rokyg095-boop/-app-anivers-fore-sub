@@ -226,6 +226,42 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Validation Blueprint: GlobalAppearance
+    function isValidGlobalAppearance(data, settingId) {
+      return data.keys().hasAll([
+          'settingId',
+          'wallpaperBrightness',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'settingId',
+          'wallpaperBrightness',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.settingId is string
+        && data.settingId.size() >= 1
+        && data.settingId.size() <= 64
+        && data.settingId == 'globalAppearance'
+        && settingId == 'globalAppearance'
+        && data.wallpaperBrightness is int
+        && data.wallpaperBrightness >= 20
+        && data.wallpaperBrightness <= 100
+        && data.isPublic is bool
+        && data.isPublic == true
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Validation Blueprint: AdminUser
     function isValidAdminUser(data, userId) {
       return data.keys().hasAll(['uid', 'role', 'createdAt'])
@@ -311,31 +347,49 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(workId);
     }
 
-    // Site entry access gate (hashed passcode check for visitors; writable ONLY by verified admins)
+    // Site global settings (accessGate & globalAppearance; writable ONLY by verified admins)
     match /siteSettings/{settingId} {
-      allow get: if settingId == 'accessGate' && (isAdmin() || resource == null || existing().isPublic == true);
+      allow get: if (settingId == 'accessGate' || settingId == 'globalAppearance')
+        && (isAdmin() || resource == null || existing().isPublic == true);
       allow list: if false;
 
       allow create: if isAdmin()
         && isValidId(settingId)
-        && isValidAccessGate(incoming(), settingId)
+        && (
+          (settingId == 'accessGate' && isValidAccessGate(incoming(), settingId))
+          || (settingId == 'globalAppearance' && isValidGlobalAppearance(incoming(), settingId))
+        )
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
       allow update: if isAdmin()
-        && isValidAccessGate(incoming(), settingId)
         && isValidId(settingId)
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'enabled',
-          'passcodeHash',
-          'gateVersion',
-          'updatedByUid',
-          'updatedAt'
-        ]);
+        && (
+          (
+            settingId == 'accessGate'
+            && isValidAccessGate(incoming(), settingId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'enabled',
+              'passcodeHash',
+              'gateVersion',
+              'updatedByUid',
+              'updatedAt'
+            ])
+          )
+          || (
+            settingId == 'globalAppearance'
+            && isValidGlobalAppearance(incoming(), settingId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'wallpaperBrightness',
+              'updatedByUid',
+              'updatedAt'
+            ])
+          )
+        );
 
-      allow delete: if isAdmin() && settingId == 'accessGate';
+      allow delete: if isAdmin() && (settingId == 'accessGate' || settingId == 'globalAppearance');
     }
 
     // Validation Blueprint: CatalogOverride
