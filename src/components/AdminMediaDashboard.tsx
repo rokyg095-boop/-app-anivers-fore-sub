@@ -24,9 +24,8 @@ import {
   Lock,
   KeyRound,
   Eye,
-  EyeOff,
+  EyeOff
 } from 'lucide-react';
-import { AdminGlobalWallpaperPanel } from './AdminGlobalWallpaperPanel.tsx';
 import { ALL_MEDIA_WORKS } from '../data/mockData.ts';
 import {
   extractDriveFileId,
@@ -1537,16 +1536,6 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
                     </button>
                   </div>
                 </form>
-              )}
-
-              {/* Global Site Wallpaper Sync Panel (Admin -> All Visitors via siteSettings/siteBackground) */}
-              {isVerifiedAdminUser(authUser) && (
-                <AdminGlobalWallpaperPanel
-                  onToast={(msg) => {
-                    setSaveToast(msg);
-                    setTimeout(() => setSaveToast(null), 4500);
-                  }}
-                />
               )}
             </div>
           )}

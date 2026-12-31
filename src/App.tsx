@@ -30,14 +30,12 @@ import { VideoPlayerModal } from './components/VideoPlayerModal.tsx';
 import { ComicDetailModal } from './components/ComicDetailModal.tsx';
 import { AdminMediaDashboard } from './components/AdminMediaDashboard.tsx';
 import { AdminCreateWorkModal } from './components/AdminCreateWorkModal.tsx';
-import { UserAccountModal } from './components/UserAccountModal.tsx';
 import { AccessGateScreen } from './components/AccessGateScreen.tsx';
 import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { BrowseShowcaseSection } from './components/BrowseShowcaseSection.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { useSiteStyle } from './utils/siteStyle.ts';
-import { fetchGlobalSiteBackground, useSiteBackground } from './utils/siteBackground.ts';
-import { User } from 'firebase/auth';
+import { useSiteBackground } from './utils/siteBackground.ts';
 import {
   syncEpisodeSourcesFromServer,
   attachRealtimeCloudListener,
@@ -63,7 +61,12 @@ import {
   getDefaultAccessGateConfig,
   isAccessUnlockedLocally,
 } from './utils/accessGate.ts';
-import { isVerifiedAdminUser, subscribeAuthState } from './firebase.ts';
+import {
+  isVerifiedAdminUser,
+  readLocalAuthSessionMarker,
+  signOutUser,
+  subscribeAuthState,
+} from './firebase.ts';
 import { WatchPartyJoinModal } from './components/WatchPartyJoinModal.tsx';
 import {
   createWatchPartyRoom,
@@ -103,11 +106,19 @@ export default function App() {
   const [siteStyleId, setSiteStyleId, siteStyleMeta] = useSiteStyle();
   const [siteBgConfig, , , activeBgPreset] = useSiteBackground();
   const [isAdminOpen, setIsAdminOpen] = useState<boolean>(false);
-  const [adminModeEnabled, setAdminModeEnabled] = useState<boolean>(false);
   const [isOwnerAdmin, setIsOwnerAdmin] = useState<boolean>(false);
-  const [authUser, setAuthUser] = useState<User | null>(null);
-  const [isAccountModalOpen, setIsAccountModalOpen] = useState<boolean>(false);
-  const [currentUserBadge, setCurrentUserBadge] = useState<CurrentUserBadge | null>(null);
+  const [hasLocalSession, setHasLocalSession] = useState<boolean>(() =>
+    Boolean(readLocalAuthSessionMarker())
+  );
+  const [currentUserBadge, setCurrentUserBadge] = useState<CurrentUserBadge | null>(() => {
+    const marker = readLocalAuthSessionMarker();
+    if (!marker) return null;
+    return {
+      name: marker.displayName,
+      email: marker.email || undefined,
+      photoURL: marker.photoURL,
+    };
+  });
   const [authReadyUser, setAuthReadyUser] = useState<boolean>(false);
   const [gateConfig, setGateConfig] = useState<AccessGateConfig>(() =>
     getDefaultAccessGateConfig()
@@ -172,31 +183,32 @@ export default function App() {
 
   const [, setSourcesTick] = useState<number>(0);
 
-  const canAccessSite = !gateConfig.enabled || isUnlockedLocally || isOwnerAdmin;
-  const isActiveAdmin = isOwnerAdmin && adminModeEnabled;
+  // Primary gate is Email/Password or Google sign-in persisted locally.
+  // Invite passcode is disabled/backup-only and never blocks regular signed-in users.
+  const canAccessSite = authReadyUser || hasLocalSession || isUnlockedLocally || isOwnerAdmin;
 
-  // Initialize Auth & Access Gate configuration first
+  // Initialize Auth & local default access gate configuration (zero extra Firestore reads)
   React.useEffect(() => {
     let active = true;
 
     const unsubscribeAuth = subscribeAuthState((user, ready) => {
       if (!active) return;
-      const verifiedOwner = Boolean(ready && user && isVerifiedAdminUser(user));
-      setAuthReadyUser(Boolean(ready && user));
-      setAuthUser(ready ? user : null);
-      setIsOwnerAdmin(verifiedOwner);
-      if (!verifiedOwner) {
-        setAdminModeEnabled(false);
+      const isSignedIn = Boolean(ready && user);
+      const isAdmin = Boolean(ready && user && isVerifiedAdminUser(user));
+      setAuthReadyUser(isSignedIn);
+      setHasLocalSession(isSignedIn);
+      setIsOwnerAdmin(isAdmin);
+      if (!isAdmin) {
         setIsAdminOpen(false);
         setCreateWorkCategory(null);
       }
-      if (ready && user) {
+      if (isSignedIn && user) {
         setCurrentUserBadge({
           name: user.displayName || user.email?.split('@')[0] || 'مستخدم',
           email: user.email || undefined,
           photoURL: user.photoURL || undefined,
         });
-      } else {
+      } else if (ready) {
         setCurrentUserBadge(null);
       }
     });
@@ -251,14 +263,13 @@ export default function App() {
     }
   }, [canAccessSite]);
 
-  // Sync saved episode links + custom works + catalog overrides + cached global wallpaper after site unlock
+  // Sync saved episode links + custom works + catalog overrides ONLY after site access is unlocked
   React.useEffect(() => {
     if (!canAccessSite) return;
 
     void syncEpisodeSourcesFromServer();
     void syncCustomWorksFromCloud();
     void syncCatalogOverridesFromCloud();
-    void fetchGlobalSiteBackground();
 
     let unsubscribeRealtime: (() => void) | null = null;
     let unsubscribeWorksRealtime: (() => void) | null = null;
@@ -275,7 +286,7 @@ export default function App() {
     window.addEventListener(CATALOG_OVERRIDES_UPDATED_EVENT, handleSourcesUpdate);
 
     const handleKey = (e: KeyboardEvent) => {
-      if (!isActiveAdmin) return;
+      if (!isOwnerAdmin) return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'a' || e.key === 'A')) {
         e.preventDefault();
         setIsAdminOpen((prev) => !prev);
@@ -297,7 +308,7 @@ export default function App() {
       window.removeEventListener(CATALOG_OVERRIDES_UPDATED_EVENT, handleSourcesUpdate);
       window.removeEventListener('keydown', handleKey);
     };
-  }, [canAccessSite, authReadyUser, isActiveAdmin]);
+  }, [canAccessSite, authReadyUser, isOwnerAdmin]);
 
   // Keep "متابعة المشاهدة" synced with localStorage updates
   React.useEffect(() => {
@@ -526,7 +537,10 @@ export default function App() {
     return (
       <AccessGateScreen
         gateConfig={gateConfig}
-        onUnlocked={() => setIsUnlockedLocally(true)}
+        onUnlocked={() => {
+          setHasLocalSession(Boolean(readLocalAuthSessionMarker()));
+          setIsUnlockedLocally(true);
+        }}
       />
     );
   }
@@ -551,23 +565,23 @@ export default function App() {
       }`}
       dir="rtl"
     >
-      {/* Fixed Global Site Background Layer driven by --aniverse-bg-image (vivid & sharp) */}
+      {/* Fixed Global Site Background Layer driven by --aniverse-bg-image */}
       {(isSkyGlass || hasCustomImageBg) && (
         <div
           className="fixed inset-0 z-0 pointer-events-none overflow-hidden"
           aria-hidden="true"
         >
           <div
-            className={`aniverse-global-bg-layer absolute inset-0 transition-all duration-500 ${
+            className={`aniverse-global-bg-layer absolute inset-0 scale-105 transition-all duration-500 ${
               hasCustomImageBg
-                ? 'blur-0 opacity-100'
+                ? 'blur-[2px] opacity-100'
                 : `${activeBgPreset.blurClass} ${activeBgPreset.opacityClass}`
             }`}
           />
           <div
             className={`absolute inset-0 transition-colors duration-500 ${
               hasCustomImageBg
-                ? 'bg-gradient-to-b from-sky-950/10 via-transparent to-sky-950/20'
+                ? 'bg-gradient-to-b from-[#133270]/42 via-[#1d4c9c]/32 to-[#102960]/52'
                 : activeBgPreset.overlayClass
             }`}
           />
@@ -587,7 +601,7 @@ export default function App() {
         onOpenSearch={() => setIsSearchModalOpen(true)}
         onOpenStyles={() => setIsStyleModalOpen(true)}
         onOpenFavorites={() => setIsFavoritesOpen(true)}
-        onOpenImport={isActiveAdmin ? () => setIsAdminOpen(true) : undefined}
+        onOpenImport={isOwnerAdmin ? () => setIsAdminOpen(true) : undefined}
         totalWorksCount={allEffectiveMedia.length + COMICS_DATA.length}
         favoritesCount={favoriteIds.length}
         currentStyleName={siteStyleMeta.name}
@@ -599,20 +613,17 @@ export default function App() {
         }}
         activeWatchPartyCode={activeWatchPartyCode}
         currentUser={currentUserBadge}
-        isOwnerAdmin={isActiveAdmin}
-        isVerifiedAdmin={isOwnerAdmin}
-        isAdminModeActive={adminModeEnabled}
-        onToggleAdminMode={() => {
-          setAdminModeEnabled((prev) => {
-            const next = !prev;
-            if (!next) {
-              setIsAdminOpen(false);
-              setCreateWorkCategory(null);
-            }
-            return next;
-          });
+        isOwnerAdmin={isOwnerAdmin}
+        onSignOut={() => {
+          setIsAdminOpen(false);
+          setCreateWorkCategory(null);
+          setIsOwnerAdmin(false);
+          setAuthReadyUser(false);
+          setHasLocalSession(false);
+          setIsUnlockedLocally(false);
+          setCurrentUserBadge(null);
+          void signOutUser();
         }}
-        onOpenAccount={() => setIsAccountModalOpen(true)}
       />
 
       {/* Main Content Area (extra bottom padding on mobile for floating Bottom Nav) */}
@@ -653,7 +664,7 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2 mb-3.5">
                   <h2
                     className={`text-lg sm:text-xl font-black flex items-center gap-2 ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-[0_1px_6px_rgba(6,24,64,0.65)]'
+                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
                     }`}
                   >
                     <Clock className="w-4 h-4 sm:w-5 sm:h-5 text-white/90 shrink-0" />
@@ -756,7 +767,7 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2 mb-3.5">
                   <h2
                     className={`text-lg sm:text-xl font-black flex items-center gap-2 ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-[0_1px_6px_rgba(6,24,64,0.65)]'
+                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
                     }`}
                   >
                     <Flame className="w-4 h-4 sm:w-5 sm:h-5 text-white/90 shrink-0" />
@@ -796,7 +807,7 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2 mb-2.5">
                   <h2
                     className={`text-sm font-black ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-[0_1px_6px_rgba(6,24,64,0.65)]'
+                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
                     }`}
                   >
                     {activeHomeFilter === 'all' ? 'قد يعجبك' : activeFilterLabel}
@@ -829,7 +840,7 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2 mb-3">
                   <h2
                     className={`text-base sm:text-xl font-black ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-[0_1px_6px_rgba(6,24,64,0.65)]'
+                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
                     }`}
                   >
                     الأنمي
@@ -871,7 +882,7 @@ export default function App() {
               <div className="flex items-center justify-between gap-2 mb-3.5">
                 <h2
                   className={`text-lg sm:text-2xl font-black ${
-                    siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-[0_1px_6px_rgba(6,24,64,0.65)]'
+                    siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
                   }`}
                 >
                   المسلسلات
@@ -940,7 +951,7 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2 mb-3.5">
                   <h2
                     className={`text-lg sm:text-2xl font-black ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-[0_1px_6px_rgba(6,24,64,0.65)]'
+                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
                     }`}
                   >
                     الأفلام
@@ -983,7 +994,7 @@ export default function App() {
                 <div className="flex items-center justify-between gap-2 mb-3.5">
                   <h2
                     className={`text-lg sm:text-2xl font-black ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-[0_1px_6px_rgba(6,24,64,0.65)]'
+                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
                     }`}
                   >
                     الأنميشن والكرتون
@@ -1025,7 +1036,7 @@ export default function App() {
               <div className="flex items-center justify-between gap-2 mb-3.5">
                 <h2
                   className={`text-lg sm:text-2xl font-black ${
-                    siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-[0_1px_6px_rgba(6,24,64,0.65)]'
+                    siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
                   }`}
                 >
                   الكوميكس
@@ -1115,10 +1126,10 @@ export default function App() {
           <AnimeView
             onSelectSeries={(s) => setSelectedDubForDetail(s)}
             onPlayEpisode={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
-            onOpenAdmin={isActiveAdmin ? () => setIsAdminOpen(true) : undefined}
-            isOwnerAdmin={isActiveAdmin}
+            onOpenAdmin={() => setIsAdminOpen(true)}
+            isOwnerAdmin={isOwnerAdmin}
             onOpenCreateWork={
-              isActiveAdmin ? () => setCreateWorkCategory('anime') : undefined
+              isOwnerAdmin ? () => setCreateWorkCategory('anime') : undefined
             }
           />
         )}
@@ -1128,10 +1139,10 @@ export default function App() {
           <MoviesView
             onSelectSeries={(s) => setSelectedDubForDetail(s)}
             onPlayEpisode={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
-            onOpenAdmin={isActiveAdmin ? () => setIsAdminOpen(true) : undefined}
-            isOwnerAdmin={isActiveAdmin}
+            onOpenAdmin={() => setIsAdminOpen(true)}
+            isOwnerAdmin={isOwnerAdmin}
             onOpenCreateWork={
-              isActiveAdmin ? () => setCreateWorkCategory('movie') : undefined
+              isOwnerAdmin ? () => setCreateWorkCategory('movie') : undefined
             }
           />
         )}
@@ -1141,10 +1152,10 @@ export default function App() {
           <TvSeriesView
             onSelectSeries={(s) => setSelectedDubForDetail(s)}
             onPlayEpisode={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
-            onOpenAdmin={isActiveAdmin ? () => setIsAdminOpen(true) : undefined}
-            isOwnerAdmin={isActiveAdmin}
+            onOpenAdmin={() => setIsAdminOpen(true)}
+            isOwnerAdmin={isOwnerAdmin}
             onOpenCreateWork={
-              isActiveAdmin ? () => setCreateWorkCategory('tv') : undefined
+              isOwnerAdmin ? () => setCreateWorkCategory('tv') : undefined
             }
           />
         )}
@@ -1237,7 +1248,7 @@ export default function App() {
               </div>
 
               <div className="flex flex-wrap items-center gap-3">
-                {isActiveAdmin && (
+                {isOwnerAdmin && (
                   <button
                     type="button"
                     onClick={() => setIsAdminOpen(true)}
@@ -1378,17 +1389,16 @@ export default function App() {
 
             <PWAInstallButton variant="footer" />
 
-            {/* Admin Gateway strictly hidden unless verified owner explicitly enabled admin mode */}
-            {isActiveAdmin && (
+            {/* Strictly Hidden Admin Gateway in Footer (Owner Only) */}
+            {isOwnerAdmin && (
               <button
-                type="button"
                 onClick={() => setIsAdminOpen(true)}
-                className={`flex items-center gap-1 hover:text-white transition-colors cursor-pointer text-[11px] whitespace-nowrap shrink-0 ${
-                  isSkyGlass ? 'text-white/85' : 'text-neutral-700'
+                className={`flex items-center gap-1 hover:text-white transition-colors cursor-pointer text-[11px] ${
+                  isSkyGlass ? 'text-white/75' : 'text-white/45'
                 }`}
                 title="لوحة تحكم المشرف لإدارة روابط درايف والترجمات (Ctrl+Shift+A)"
               >
-                <ShieldCheck className="w-3.5 h-3.5 text-white/90" />
+                <ShieldCheck className="w-3.5 h-3.5 text-white/80" />
                 <span>لوحة المشرف</span>
               </button>
             )}
@@ -1448,7 +1458,7 @@ export default function App() {
             })
           }
           onClose={() => setActiveVideoSession(null)}
-          onOpenAdmin={isActiveAdmin ? () => setIsAdminOpen(true) : undefined}
+          onOpenAdmin={isOwnerAdmin ? () => setIsAdminOpen(true) : undefined}
           watchPartyCode={activeWatchPartyCode}
           onWatchPartyCodeChange={setActiveWatchPartyCode}
           onOpenJoinWatchParty={() => {
@@ -1474,8 +1484,8 @@ export default function App() {
         />
       )}
 
-      {/* Admin Media Dashboard Modal (Strictly Unmounted unless Verified Owner + Explicit Admin Mode) */}
-      {isActiveAdmin && isAdminOpen && (
+      {/* Admin Media Dashboard Modal (Strictly Locked to Verified Owner Email) */}
+      {isOwnerAdmin && (
         <AdminMediaDashboard
           isOpen={isAdminOpen}
           onClose={() => {
@@ -1518,41 +1528,14 @@ export default function App() {
         currentStyleId={siteStyleId}
         onSelectStyle={(next) => setSiteStyleId(next)}
         onClose={() => setIsStyleModalOpen(false)}
-        isActiveAdmin={isActiveAdmin}
         sampleCovers={allEffectiveMedia
           .slice(0, 4)
           .map((w) => w.coverImage || w.bannerImage)
           .filter(Boolean)}
       />
 
-      {/* User Account Modal (Sign-In / Sign-Up / Local Cached Lists / Verified-Admin Toggle) */}
-      <UserAccountModal
-        isOpen={isAccountModalOpen}
-        onClose={() => setIsAccountModalOpen(false)}
-        user={authUser}
-        favoritesCount={favoriteIds.length}
-        watchHistoryCount={watchHistory.length}
-        onOpenFavorites={() => setIsFavoritesOpen(true)}
-        adminModeEnabled={adminModeEnabled}
-        onToggleAdminMode={() => {
-          setAdminModeEnabled((prev) => {
-            const next = !prev;
-            if (!next) {
-              setIsAdminOpen(false);
-              setCreateWorkCategory(null);
-            }
-            return next;
-          });
-        }}
-        onOpenAdminPanel={() => {
-          if (isActiveAdmin) {
-            setIsAdminOpen(true);
-          }
-        }}
-      />
-
-      {/* Owner-Only Add/Edit Custom Work Modal (Strictly Gated Behind Active Admin Mode) */}
-      {isActiveAdmin && (
+      {/* Owner-Only Add/Edit Custom Work Modal (Opened strictly from Admin Panel by verified owner) */}
+      {isOwnerAdmin && (
         <AdminCreateWorkModal
           isOpen={createWorkCategory !== null}
           defaultCategory={createWorkCategory || 'anime'}

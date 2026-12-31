@@ -1190,12 +1190,25 @@ async function startServer(): Promise<void> {
     10768: 'حرب وسياسة',
   };
 
+  const tmdbDiscoverCache = new Map<
+    string,
+    { expiresAt: number; payload: Record<string, unknown> }
+  >();
+  const TMDB_DISCOVER_CACHE_TTL_MS = 10 * 60 * 1000;
+
   app.get('/api/tmdb/discover', async (req, res) => {
+    const category = String(req.query.category || 'movie').trim();
+    const feed = String(req.query.feed || 'popular').trim();
+    const rawQuery = String(req.query.query || '').trim();
+    const page = Math.min(20, Math.max(1, Number(req.query.page) || 1));
+    const cacheKey = `${category}|${feed}|${rawQuery.toLowerCase()}|${page}`;
+    const cachedEntry = tmdbDiscoverCache.get(cacheKey);
+    if (cachedEntry && cachedEntry.expiresAt > Date.now()) {
+      res.json({ ...cachedEntry.payload, cached: true });
+      return;
+    }
+
     try {
-      const category = String(req.query.category || 'movie').trim();
-      const feed = String(req.query.feed || 'popular').trim();
-      const rawQuery = String(req.query.query || '').trim();
-      const page = Math.min(20, Math.max(1, Number(req.query.page) || 1));
       const tmdbConfigured = Boolean(getTmdbApiKey());
       const omdbKey = getOmdbApiKey();
       const isMovieCat = category === 'movie';
@@ -1597,7 +1610,13 @@ async function startServer(): Promise<void> {
         merged.push(item);
       }
 
-      res.json({
+      // If upstream returned nothing temporarily, fall back to last cached entry for this key
+      if (merged.length === 0 && cachedEntry) {
+        res.json({ ...cachedEntry.payload, cached: true, stale: true });
+        return;
+      }
+
+      const payload = {
         ok: true,
         configured: tmdbConfigured,
         sourcesAvailable: {
@@ -1609,9 +1628,22 @@ async function startServer(): Promise<void> {
         page,
         totalPages: tmdbOut.totalPages,
         results: merged,
-      });
+      };
+
+      if (merged.length > 0) {
+        tmdbDiscoverCache.set(cacheKey, {
+          expiresAt: Date.now() + TMDB_DISCOVER_CACHE_TTL_MS,
+          payload,
+        });
+      }
+
+      res.json(payload);
     } catch (err) {
       console.error('API discover error:', err);
+      if (cachedEntry) {
+        res.json({ ...cachedEntry.payload, cached: true, stale: true });
+        return;
+      }
       res.status(502).json({ ok: false, error: 'Failed to discover works from APIs' });
     }
   });

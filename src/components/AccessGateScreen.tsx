@@ -1,14 +1,26 @@
 import React, { useState } from 'react';
-import { Lock, Eye, EyeOff, KeyRound, ShieldCheck, AlertCircle, LogIn } from 'lucide-react';
+import {
+  AlertCircle,
+  Eye,
+  EyeOff,
+  KeyRound,
+  LogIn,
+  Mail,
+  User as UserIcon,
+  UserPlus,
+  WifiOff,
+  Lock,
+} from 'lucide-react';
 import {
   AccessGateConfig,
   verifyAndUnlockPasscode,
 } from '../utils/accessGate.ts';
 import {
-  ADMIN_EMAIL,
-  isVerifiedAdminUser,
-  signInWithGoogleAdmin,
-  signOutAdmin,
+  classifyFirebaseAuthError,
+  AuthErrorKind,
+  registerWithEmailAccount,
+  signInWithEmailAccount,
+  signInWithGoogleUser,
 } from '../firebase.ts';
 import { BrandLogo } from './BrandLogo.tsx';
 import animeSkyBg from '../assets/images/anime_sky_backdrop_1798711303904.jpg';
@@ -18,166 +30,396 @@ interface AccessGateScreenProps {
   onUnlocked: () => void;
 }
 
+type AuthMode = 'signin' | 'signup';
+
 export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
   gateConfig,
   onUnlocked,
 }) => {
+  const [mode, setMode] = useState<AuthMode>('signin');
+  const [displayName, setDisplayName] = useState<string>('');
+  const [email, setEmail] = useState<string>('');
+  const [password, setPassword] = useState<string>('');
+  const [showPassword, setShowPassword] = useState<boolean>(false);
+  const [submitting, setSubmitting] = useState<boolean>(false);
+  const [googleLoading, setGoogleLoading] = useState<boolean>(false);
+
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorKind, setErrorKind] = useState<AuthErrorKind | null>(null);
+
+  // Backup invite code state (disabled by default; strictly optional fallback)
+  const [showBackupCode, setShowBackupCode] = useState<boolean>(false);
   const [codeInput, setCodeInput] = useState<string>('');
   const [showCode, setShowCode] = useState<boolean>(false);
-  const [checking, setChecking] = useState<boolean>(false);
-  const [adminLoading, setAdminLoading] = useState<boolean>(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [checkingCode, setCheckingCode] = useState<boolean>(false);
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const clearError = () => {
+    if (errorMsg) {
+      setErrorMsg(null);
+      setErrorKind(null);
+    }
+  };
+
+  const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!codeInput.trim()) {
-      setErrorMsg('يرجى إدخال رمز الدخول أولاً.');
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || !trimmedEmail.includes('@')) {
+      setErrorKind('credentials');
+      setErrorMsg('يرجى إدخال بريد إلكتروني صحيح.');
+      return;
+    }
+    if (!password || password.length < 6) {
+      setErrorKind('credentials');
+      setErrorMsg('يرجى إدخال كلمة مرور مكوّنة من 6 أحرف أو أرقام على الأقل.');
       return;
     }
 
-    setChecking(true);
-    setErrorMsg(null);
+    setSubmitting(true);
+    clearError();
+    try {
+      if (mode === 'signup') {
+        await registerWithEmailAccount(trimmedEmail, password, displayName);
+      } else {
+        await signInWithEmailAccount(trimmedEmail, password);
+      }
+      onUnlocked();
+    } catch (err) {
+      const classified = classifyFirebaseAuthError(err);
+      setErrorKind(classified.kind);
+      setErrorMsg(classified.messageAr);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setGoogleLoading(true);
+    clearError();
+    try {
+      await signInWithGoogleUser();
+      onUnlocked();
+    } catch (err) {
+      const classified = classifyFirebaseAuthError(err);
+      setErrorKind(classified.kind);
+      setErrorMsg(classified.messageAr);
+    } finally {
+      setGoogleLoading(false);
+    }
+  };
+
+  const handleBackupCodeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!codeInput.trim()) {
+      setErrorKind('credentials');
+      setErrorMsg('يرجى إدخال رمز الدعوة الاحتياطي أولاً.');
+      return;
+    }
+
+    setCheckingCode(true);
+    clearError();
     try {
       const ok = await verifyAndUnlockPasscode(codeInput, gateConfig);
       if (ok) {
         onUnlocked();
       } else {
-        setErrorMsg('رمز الدخول غير صحيح. تأكد من الرمز وحاول مرة أخرى.');
+        setErrorKind('credentials');
+        setErrorMsg('رمز الدعوة غير صحيح. يمكنك الدخول بالبريد الإلكتروني أو حساب Google مباشرة.');
       }
     } catch {
-      setErrorMsg('تعذر التحقق من الرمز في هذا المتصفح.');
+      setErrorKind('network');
+      setErrorMsg('تعذر التحقق من رمز الدعوة في هذا المتصفح حالياً.');
     } finally {
-      setChecking(false);
+      setCheckingCode(false);
     }
   };
 
-  const handleOwnerLogin = async () => {
-    setAdminLoading(true);
-    setErrorMsg(null);
-    try {
-      const user = await signInWithGoogleAdmin();
-      if (isVerifiedAdminUser(user)) {
-        onUnlocked();
-      } else {
-        await signOutAdmin();
-        setErrorMsg(`الدخول التلقائي مخصص لبريد المالك فقط (${ADMIN_EMAIL}). يرجى إدخال رمز الدعوة.`);
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'تعذر تسجيل الدخول بحساب Google.');
-    } finally {
-      setAdminLoading(false);
-    }
-  };
+  const isBusy = submitting || googleLoading || checkingCode;
 
   return (
     <div
-      className="min-h-screen text-white flex items-center justify-center p-4 relative overflow-hidden"
+      className="min-h-screen text-white flex items-center justify-center p-4 relative overflow-x-hidden overflow-y-auto"
       style={{
         background:
           'linear-gradient(145deg, #1b4692 0%, #2764be 28%, #3b84dc 58%, #4f9df0 82%, #265db2 100%)',
       }}
       dir="rtl"
     >
-      {/* Ambient Sky Backdrop */}
+      {/* Bright Sky Anime Backdrop */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden" aria-hidden="true">
         <img
           src={animeSkyBg}
           alt=""
-          className="w-full h-full object-cover scale-105 blur-[2px] opacity-75"
+          className="w-full h-full object-cover scale-105 brightness-110 saturate-125 contrast-105 opacity-85"
         />
-        <div className="absolute inset-0 bg-gradient-to-b from-[#1e4c9c]/40 via-[#3278d2]/28 to-[#1a438d]/52" />
+        <div className="absolute inset-0 bg-gradient-to-b from-[#1e4c9c]/32 via-[#3278d2]/20 to-[#1a438d]/42" />
       </div>
 
-      <div className="relative w-full max-w-md glass-modal-panel rounded-[28px] p-6 sm:p-8 space-y-6">
-        {/* Brand & Lock Emblem */}
-        <div className="flex flex-col items-center text-center space-y-3">
+      <div className="relative w-full max-w-md glass-modal-panel rounded-[28px] p-6 sm:p-8 space-y-5 my-4">
+        {/* Brand & Header */}
+        <div className="flex flex-col items-center text-center space-y-2.5">
           <div className="relative">
-            <div className="w-16 h-16 rounded-2xl glass-azure-panel flex items-center justify-center text-white">
-              <Lock className="w-8 h-8" />
-            </div>
-            <div className="absolute -bottom-2 -left-2">
-              <BrandLogo size="xs" />
+            <div className="w-16 h-16 rounded-2xl glass-azure-panel flex items-center justify-center text-white shadow-md">
+              <BrandLogo size="md" />
             </div>
           </div>
 
-          <div className="space-y-1.5">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-3 py-1 rounded-full glass-pill text-white whitespace-nowrap">
-              <ShieldCheck className="w-3.5 h-3.5 text-sky-100" />
-              <span>دخول خاص بالمدعوين فقط</span>
-            </span>
-
-            <h1 className="text-2xl sm:text-3xl font-black text-white tracking-tight pt-1">
-              منصة AniVerse الخاصة
+          <div className="space-y-1">
+            <h1 className="text-2xl sm:text-3xl font-black text-white tracking-tight drop-shadow-sm">
+              مرحباً بك في AniVerse
             </h1>
-            <p className="text-xs sm:text-sm text-white/85 leading-relaxed">
-              هذا الموقع محمي برمز دخول خاص. أدخل الكود الذي حصلت عليه من المشرف لفتح المكتبة.
+            <p className="text-xs sm:text-sm text-white/90 leading-relaxed max-w-xs mx-auto">
+              سجّل دخولك بالبريد الإلكتروني أو حساب Google للوصول الفوري وحفظ جلستك تلقائياً.
             </p>
           </div>
         </div>
 
-        {/* Passcode Form */}
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div className="space-y-1.5">
-            <label className="text-xs font-bold text-white/95 flex items-center gap-1.5">
-              <KeyRound className="w-3.5 h-3.5 text-sky-100" />
-              <span>رمز الدخول (كود الدعوة):</span>
-            </label>
+        {/* Mode Switcher */}
+        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-full glass-pill">
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => {
+              setMode('signin');
+              clearError();
+            }}
+            className={`py-2 px-3 rounded-full text-xs font-black transition-all cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 ${
+              mode === 'signin'
+                ? 'bg-white text-[#1b3268] shadow-sm'
+                : 'text-white/90 hover:text-white'
+            }`}
+          >
+            <LogIn className="w-3.5 h-3.5 shrink-0" />
+            <span>تسجيل الدخول</span>
+          </button>
+          <button
+            type="button"
+            disabled={isBusy}
+            onClick={() => {
+              setMode('signup');
+              clearError();
+            }}
+            className={`py-2 px-3 rounded-full text-xs font-black transition-all cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 ${
+              mode === 'signup'
+                ? 'bg-white text-[#1b3268] shadow-sm'
+                : 'text-white/90 hover:text-white'
+            }`}
+          >
+            <UserPlus className="w-3.5 h-3.5 shrink-0" />
+            <span>إنشاء حساب جديد</span>
+          </button>
+        </div>
 
+        {/* Google Sign-In Primary Option */}
+        <button
+          type="button"
+          onClick={handleGoogleSignIn}
+          disabled={isBusy}
+          className="w-full py-3 px-4 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] font-black text-sm shadow-sm transition-all cursor-pointer active:scale-[0.99] disabled:opacity-60 flex items-center justify-center gap-2.5 whitespace-nowrap shrink-0"
+        >
+          <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="#4285F4"
+              d="M23.745 12.27c0-.79-.07-1.54-.19-2.27h-11.3v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"
+            />
+            <path
+              fill="#34A853"
+              d="M12.255 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96h-3.98v3.09C3.515 21.3 7.565 24 12.255 24z"
+            />
+            <path
+              fill="#FBBC05"
+              d="M5.525 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62h-3.98a11.86 11.86 0 000 10.76l3.98-3.09z"
+            />
+            <path
+              fill="#EA4335"
+              d="M12.255 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C18.205 1.19 15.495 0 12.255 0c-4.69 0-8.74 2.7-10.71 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"
+            />
+          </svg>
+          <span>{googleLoading ? 'جاري فتح نافذة Google...' : 'المتابعة بحساب Google'}</span>
+        </button>
+
+        {/* Divider */}
+        <div className="flex items-center gap-3 text-[11px] font-bold text-white/80">
+          <div className="flex-1 h-px bg-white/25" />
+          <span className="whitespace-nowrap shrink-0">أو عبر البريد الإلكتروني</span>
+          <div className="flex-1 h-px bg-white/25" />
+        </div>
+
+        {/* Email / Password Form */}
+        <form onSubmit={handleEmailSubmit} className="space-y-3.5">
+          {mode === 'signup' && (
+            <div className="space-y-1">
+              <label className="text-xs font-bold text-white/95 flex items-center gap-1.5">
+                <UserIcon className="w-3.5 h-3.5 text-sky-100 shrink-0" />
+                <span>الاسم (اختياري):</span>
+              </label>
+              <input
+                type="text"
+                value={displayName}
+                onChange={(e) => {
+                  setDisplayName(e.target.value);
+                  clearError();
+                }}
+                placeholder="مثال: أحمد"
+                maxLength={60}
+                autoComplete="name"
+                className="glass-pill w-full rounded-full py-2.5 px-4 text-sm text-white placeholder:text-white/60 focus:outline-none focus:border-white/75 transition-colors"
+              />
+            </div>
+          )}
+
+          <div className="space-y-1">
+            <label className="text-xs font-bold text-white/95 flex items-center gap-1.5">
+              <Mail className="w-3.5 h-3.5 text-sky-100 shrink-0" />
+              <span>البريد الإلكتروني:</span>
+            </label>
+            <input
+              type="email"
+              value={email}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                clearError();
+              }}
+              placeholder="name@example.com"
+              autoComplete="email"
+              dir="ltr"
+              required
+              className="glass-pill w-full rounded-full py-2.5 px-4 text-sm text-white placeholder:text-white/60 focus:outline-none focus:border-white/75 transition-colors text-left"
+            />
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-xs font-bold text-white/95 flex items-center gap-1.5">
+              <Lock className="w-3.5 h-3.5 text-sky-100 shrink-0" />
+              <span>كلمة المرور:</span>
+            </label>
             <div className="relative">
               <input
-                type={showCode ? 'text' : 'password'}
-                value={codeInput}
+                type={showPassword ? 'text' : 'password'}
+                value={password}
                 onChange={(e) => {
-                  setCodeInput(e.target.value);
-                  if (errorMsg) setErrorMsg(null);
+                  setPassword(e.target.value);
+                  clearError();
                 }}
-                placeholder="أدخل رمز الدخول..."
-                autoFocus
-                autoComplete="off"
+                placeholder="6 أحرف أو أرقام على الأقل"
+                autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
                 dir="ltr"
-                className="glass-pill w-full rounded-full py-3 px-11 text-center text-lg font-mono tracking-[0.25em] text-white placeholder:text-white/60 placeholder:tracking-normal placeholder:text-xs focus:outline-none focus:border-white/75 transition-colors"
+                minLength={6}
+                required
+                className="glass-pill w-full rounded-full py-2.5 pr-4 pl-11 text-sm text-white placeholder:text-white/60 focus:outline-none focus:border-white/75 transition-colors text-left"
               />
-
               <button
                 type="button"
-                onClick={() => setShowCode((prev) => !prev)}
-                className="absolute left-3 top-1/2 -translate-y-1/2 text-white/75 hover:text-white transition-colors cursor-pointer"
-                title={showCode ? 'إخفاء الرمز' : 'إظهار الرمز'}
+                onClick={() => setShowPassword((prev) => !prev)}
+                className="absolute left-3.5 top-1/2 -translate-y-1/2 text-white/75 hover:text-white transition-colors cursor-pointer"
+                title={showPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
               >
-                {showCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
               </button>
             </div>
           </div>
 
           {errorMsg && (
-            <div className="p-3 rounded-2xl bg-white/15 border border-white/40 text-white text-xs font-bold flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0 text-sky-100" />
-              <span>{errorMsg}</span>
+            <div
+              role="alert"
+              className={`p-3 rounded-2xl border text-xs font-bold flex items-start gap-2.5 leading-relaxed ${
+                errorKind === 'network'
+                  ? 'bg-sky-950/45 border-sky-200/50 text-sky-50'
+                  : errorKind === 'credentials'
+                  ? 'bg-rose-950/45 border-rose-200/50 text-rose-50'
+                  : 'bg-amber-950/40 border-amber-200/50 text-amber-50'
+              }`}
+            >
+              {errorKind === 'network' ? (
+                <WifiOff className="w-4 h-4 shrink-0 mt-0.5 text-sky-200" />
+              ) : (
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-200" />
+              )}
+              <div className="space-y-0.5">
+                <div className="text-[11px] opacity-90 font-black">
+                  {errorKind === 'network'
+                    ? 'مشكلة اتصال مؤقتة'
+                    : errorKind === 'credentials'
+                    ? 'تحقق من بيانات الدخول'
+                    : errorKind === 'config'
+                    ? 'إعداد مطلوب في Firebase'
+                    : 'تعذّر تسجيل الدخول'}
+                </div>
+                <div>{errorMsg}</div>
+              </div>
             </div>
           )}
 
           <button
             type="submit"
-            disabled={checking}
-            className="w-full py-3 px-4 rounded-full bg-white hover:bg-blue-50 text-[#1b3268] font-black text-sm shadow-sm transition-all cursor-pointer active:scale-[0.99] disabled:opacity-60 flex items-center justify-center gap-2"
+            disabled={isBusy}
+            className="w-full py-3 px-4 rounded-full glass-indigo-panel hover:border-white text-white font-black text-sm shadow-sm transition-all cursor-pointer active:scale-[0.99] disabled:opacity-60 flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
           >
-            <KeyRound className="w-4 h-4" />
-            <span>{checking ? 'جاري التحقق من الرمز...' : 'فتح الدخول للموقع'}</span>
+            {mode === 'signup' ? (
+              <UserPlus className="w-4 h-4 shrink-0" />
+            ) : (
+              <LogIn className="w-4 h-4 shrink-0" />
+            )}
+            <span>
+              {submitting
+                ? mode === 'signup'
+                  ? 'جاري إنشاء الحساب...'
+                  : 'جاري تسجيل الدخول...'
+                : mode === 'signup'
+                ? 'إنشاء الحساب والدخول'
+                : 'تسجيل الدخول'}
+            </span>
           </button>
         </form>
 
-        {/* Owner Direct Sign-In */}
-        <div className="pt-4 border-t border-white/25 flex flex-col items-center gap-2 text-center">
-          <button
-            type="button"
-            onClick={handleOwnerLogin}
-            disabled={adminLoading}
-            className="text-xs font-bold text-white/85 hover:text-white transition-colors cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
-          >
-            <LogIn className="w-3.5 h-3.5" />
-            <span>{adminLoading ? 'جاري فتح نافذة Google...' : 'دخول مالك الموقع مباشرة (Google)'}</span>
-          </button>
-        </div>
+        {/* Optional Backup Invite Code (disabled by default; strictly secondary) */}
+        {gateConfig.enabled && (
+          <div className="pt-3 border-t border-white/25 space-y-3">
+            <button
+              type="button"
+              onClick={() => {
+                setShowBackupCode((prev) => !prev);
+                clearError();
+              }}
+              className="w-full text-center text-xs font-bold text-white/80 hover:text-white transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+            >
+              <KeyRound className="w-3.5 h-3.5 shrink-0" />
+              <span>{showBackupCode ? 'إخفاء رمز الدعوة الاحتياطي' : 'هل لديك رمز دعوة احتياطي؟'}</span>
+            </button>
+
+            {showBackupCode && (
+              <form onSubmit={handleBackupCodeSubmit} className="space-y-2.5">
+                <div className="relative">
+                  <input
+                    type={showCode ? 'text' : 'password'}
+                    value={codeInput}
+                    onChange={(e) => {
+                      setCodeInput(e.target.value);
+                      clearError();
+                    }}
+                    placeholder="رمز الدعوة الاحتياطي"
+                    autoComplete="off"
+                    dir="ltr"
+                    className="glass-pill w-full rounded-full py-2.5 px-10 text-center text-sm font-mono tracking-widest text-white placeholder:text-white/60 placeholder:tracking-normal focus:outline-none focus:border-white/75"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCode((prev) => !prev)}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-white/75 hover:text-white cursor-pointer"
+                  >
+                    {showCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                <button
+                  type="submit"
+                  disabled={isBusy}
+                  className="w-full py-2 px-4 rounded-full glass-pill glass-pill-hover text-white text-xs font-bold cursor-pointer disabled:opacity-60"
+                >
+                  {checkingCode ? 'جاري التحقق...' : 'الدخول بالرمز الاحتياطي'}
+                </button>
+              </form>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

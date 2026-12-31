@@ -95,13 +95,3 @@ export function removeWatchHistoryItem(seriesId: string): void {
     // Ignore storage errors
   }
 }
-
-export function clearWatchHistory(): void {
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.removeItem(WATCH_HISTORY_KEY);
-    window.dispatchEvent(new CustomEvent(WATCH_HISTORY_UPDATED_EVENT));
-  } catch {
-    // Ignore storage errors
-  }
-}

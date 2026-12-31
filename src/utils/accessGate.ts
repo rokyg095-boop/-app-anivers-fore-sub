@@ -39,18 +39,27 @@ export async function hashPasscode(code: string): Promise<string> {
 
 export function getDefaultAccessGateConfig(): AccessGateConfig {
   return {
-    enabled: true,
+    // Email/Google auth is now the primary entry gate; invite code is backup/disabled by default.
+    enabled: false,
     passcodeHash: DEFAULT_PASSCODE_HASH,
     gateVersion: 1,
     source: 'default',
   };
 }
 
-export async function fetchAccessGateConfig(): Promise<AccessGateConfig> {
+/**
+ * Returns the local/default access gate config without performing any Firestore reads
+ * during normal visitor sign-in so quota errors can never block regular users.
+ */
+export async function fetchAccessGateConfig(
+  options: { checkCloud?: boolean } = {}
+): Promise<AccessGateConfig> {
+  if (!options.checkCloud) {
+    return getDefaultAccessGateConfig();
+  }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return getDefaultAccessGateConfig();
   }
-  const docPath = 'siteSettings/accessGate';
   const ref = doc(db, 'siteSettings', 'accessGate');
   let timerId: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -65,7 +74,7 @@ export async function fetchAccessGateConfig(): Promise<AccessGateConfig> {
       return getDefaultAccessGateConfig();
     }
     const data = snap.data() as Record<string, unknown>;
-    const enabled = typeof data.enabled === 'boolean' ? data.enabled : true;
+    const enabled = typeof data.enabled === 'boolean' ? data.enabled : false;
     const passcodeHash =
       typeof data.passcodeHash === 'string' && /^[a-f0-9]{64}$/.test(data.passcodeHash)
         ? data.passcodeHash
@@ -85,9 +94,10 @@ export async function fetchAccessGateConfig(): Promise<AccessGateConfig> {
     if (timerId) clearTimeout(timerId);
     if (isFirestoreOfflineError(error)) {
       console.warn('Access gate check fell back to defaults while offline.');
-      return getDefaultAccessGateConfig();
+    } else {
+      console.warn('Access gate cloud read skipped (users are not blocked):', error);
     }
-    handleFirestoreError(error, OperationType.GET, docPath);
+    return getDefaultAccessGateConfig();
   }
 }
 
@@ -98,7 +108,7 @@ interface StoredUnlockPayload {
 }
 
 export function isAccessUnlockedLocally(config: AccessGateConfig): boolean {
-  if (!config.enabled) return true;
+  if (!config.enabled) return false;
   if (typeof window === 'undefined') return false;
   try {
     const raw = window.localStorage.getItem(ACCESS_GATE_STORAGE_KEY);

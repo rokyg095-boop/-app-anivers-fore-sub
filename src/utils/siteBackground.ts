@@ -1,17 +1,4 @@
 import { useEffect, useState } from 'react';
-import {
-  doc,
-  getDoc,
-  setDoc,
-  updateDoc,
-  serverTimestamp,
-} from 'firebase/firestore';
-import {
-  db,
-  auth,
-  isVerifiedAdminUser,
-  isFirestoreOfflineError,
-} from '../firebase.ts';
 import animeSkyBg from '../assets/images/anime_sky_backdrop_1798711303904.jpg';
 
 export type SiteBackgroundMode = 'preset' | 'upload' | 'url';
@@ -44,42 +31,42 @@ export const SITE_BACKGROUND_PRESETS: SiteBackgroundPreset[] = [
   {
     id: 'default',
     name: 'الأزرق الزجاجي الافتراضي',
-    description: 'سماء أنمي زرقاء ساطعة وواضحة بتفاصيل حادة بدون تضبيب.',
+    description: 'تدرج أزرق سماوي متوازن مع سماء أنمي ناعمة خلف الزجاج.',
     gradient:
-      'linear-gradient(145deg, #1b5ec8 0%, #2a80e4 32%, #47a6f8 66%, #2468cc 100%)',
+      'linear-gradient(145deg, #1b4692 0%, #2764be 28%, #3b84dc 58%, #4f9df0 82%, #265db2 100%)',
     imageUrl: animeSkyBg,
-    overlayClass: 'bg-gradient-to-b from-sky-950/10 via-transparent to-sky-950/20',
-    blurClass: 'blur-0',
-    opacityClass: 'opacity-100',
+    overlayClass: 'bg-gradient-to-b from-[#1e4c9c]/32 via-[#3278d2]/20 to-[#1a438d]/42',
+    blurClass: 'blur-[1.5px]',
+    opacityClass: 'opacity-85',
   },
   {
     id: 'anime-sky',
     name: 'مشهد أنمي أزرق',
-    description: 'عرض خلفية سماء الأنمي بأعلى وضوح وسطوع طبيعي.',
+    description: 'إظهار خلفية سماء الأنمي بوضوح أكبر مع تعتيم خفيف للقراءة.',
     gradient:
-      'linear-gradient(145deg, #1752b8 0%, #2874d8 48%, #4da8ff 100%)',
+      'linear-gradient(145deg, #173f88 0%, #2460b8 45%, #3f8ce2 100%)',
     imageUrl: animeSkyBg,
-    overlayClass: 'bg-transparent',
+    overlayClass: 'bg-gradient-to-b from-[#133372]/28 via-[#1f53a4]/18 to-[#122e68]/40',
     blurClass: 'blur-0',
     opacityClass: 'opacity-100',
   },
   {
     id: 'deep-navy',
     name: 'تدرج بحري داكن',
-    description: 'أزرق بحري واضح وهادئ مريح للعين أثناء المشاهدة الليلية.',
+    description: 'أزرق بحري هادئ وعميق مريح للعين أثناء المشاهدة الليلية.',
     gradient:
-      'linear-gradient(145deg, #0b1f4c 0%, #163b82 40%, #215bb5 75%, #102a66 100%)',
-    overlayClass: 'bg-transparent',
+      'linear-gradient(145deg, #0b1c40 0%, #142f68 38%, #1e4b96 72%, #102658 100%)',
+    overlayClass: 'bg-gradient-to-b from-[#0b1b3d]/35 via-transparent to-[#091633]/45',
     blurClass: 'blur-0',
     opacityClass: 'opacity-100',
   },
   {
     id: 'aurora-azure',
     name: 'شفق سماوي ناعم',
-    description: 'مزيج مشرق من الأزرق السماوي والياقوتي بإضاءة متدرجة.',
+    description: 'مزيج هادئ من الأزرق السماوي والياقوتي بإضاءة متدرجة.',
     gradient:
-      'radial-gradient(circle at 20% 18%, #6ec5ff 0%, transparent 48%), radial-gradient(circle at 82% 76%, #2462cc 0%, transparent 52%), linear-gradient(145deg, #1b50a8 0%, #3488e8 52%, #1f55b2 100%)',
-    overlayClass: 'bg-transparent',
+      'radial-gradient(circle at 20% 18%, #5eb8ff 0%, transparent 48%), radial-gradient(circle at 82% 76%, #2456b8 0%, transparent 52%), linear-gradient(145deg, #19438f 0%, #2f75ce 52%, #1e4898 100%)',
+    overlayClass: 'bg-gradient-to-b from-[#173d84]/18 via-transparent to-[#153572]/30',
     blurClass: 'blur-0',
     opacityClass: 'opacity-100',
   },
@@ -88,8 +75,8 @@ export const SITE_BACKGROUND_PRESETS: SiteBackgroundPreset[] = [
     name: 'غسق أزرق سينمائي',
     description: 'تدرج ليلي نيلي-سماوي مستوحى من أجواء العرض السينمائي.',
     gradient:
-      'radial-gradient(circle at 75% 20%, #5b90f5 0%, transparent 45%), linear-gradient(160deg, #132e70 0%, #2354ae 48%, #3478dc 100%)',
-    overlayClass: 'bg-transparent',
+      'radial-gradient(circle at 75% 20%, #4b7ce0 0%, transparent 45%), linear-gradient(160deg, #11265c 0%, #1f4490 48%, #2d66be 100%)',
+    overlayClass: 'bg-gradient-to-b from-[#0f2252]/30 via-[#193a82]/15 to-[#0c1d48]/42',
     blurClass: 'blur-0',
     opacityClass: 'opacity-100',
   },
@@ -102,20 +89,8 @@ export const DEFAULT_SITE_BACKGROUND: SiteBackgroundConfig = {
 };
 
 const STORAGE_KEY = 'aniverse_site_bg_v1';
-const GLOBAL_CACHE_KEY = 'aniverse_site_bg_global_cache_v1';
-const GLOBAL_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes TTL -> max 1 Firestore getDoc per visitor per 10 min
 export const SITE_BACKGROUND_CHANGED_EVENT = 'aniverse:site-background-changed';
 const MAX_DATA_URL_CHARS = 1_800_000; // ~1.35 MB binary image safe budget for localStorage
-export const MAX_GLOBAL_BG_DATA_URL_CHARS = 240_000; // Safe budget matching Firestore rule <= 250,000 chars
-
-interface GlobalBgCachePayload {
-  config: SiteBackgroundConfig;
-  version: number;
-  fetchedAt: number;
-}
-
-let inMemoryGlobalBgCache: GlobalBgCachePayload | null = null;
-let inFlightGlobalBgPromise: Promise<SiteBackgroundConfig | null> | null = null;
 
 function sanitizeConfig(raw: unknown): SiteBackgroundConfig {
   if (!raw || typeof raw !== 'object') return DEFAULT_SITE_BACKGROUND;
@@ -233,272 +208,11 @@ export function applySiteBackgroundCssVar(config: SiteBackgroundConfig): void {
   rootStyle.setProperty('--aniverse-bg-gradient', preset.gradient);
 }
 
-function readGlobalBgCache(): GlobalBgCachePayload | null {
-  if (inMemoryGlobalBgCache) return inMemoryGlobalBgCache;
-  if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.localStorage.getItem(GLOBAL_CACHE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<GlobalBgCachePayload>;
-    if (
-      !parsed ||
-      typeof parsed.fetchedAt !== 'number' ||
-      typeof parsed.version !== 'number' ||
-      !parsed.config
-    ) {
-      return null;
-    }
-    const cleanPayload: GlobalBgCachePayload = {
-      config: sanitizeConfig(parsed.config),
-      version: Math.max(1, Math.floor(parsed.version)),
-      fetchedAt: parsed.fetchedAt,
-    };
-    inMemoryGlobalBgCache = cleanPayload;
-    return cleanPayload;
-  } catch {
-    return null;
-  }
-}
-
-function writeGlobalBgCache(payload: GlobalBgCachePayload): void {
-  inMemoryGlobalBgCache = payload;
-  if (typeof window === 'undefined') return;
-  try {
-    window.localStorage.setItem(GLOBAL_CACHE_KEY, JSON.stringify(payload));
-  } catch {
-    // Ignore localStorage quota failures cleanly while keeping in-memory cache
-  }
-}
-
-function broadcastBackgroundChange(config: SiteBackgroundConfig): void {
-  if (typeof window === 'undefined') return;
-  applySiteBackgroundCssVar(config);
-  window.dispatchEvent(
-    new CustomEvent<SiteBackgroundConfig>(SITE_BACKGROUND_CHANGED_EVENT, { detail: config })
-  );
-}
-
 /**
- * Fetches the admin-published global wallpaper from `siteSettings/siteBackground`.
- * Protected by a 10-minute localStorage + in-memory TTL cache so each visitor triggers
- * at most 1 Firestore read per TTL window (zero polling / zero onSnapshot).
- */
-export async function fetchGlobalSiteBackground(
-  forceRefresh = false
-): Promise<SiteBackgroundConfig | null> {
-  if (typeof window === 'undefined') return null;
-
-  const cached = readGlobalBgCache();
-  if (
-    !forceRefresh &&
-    cached &&
-    Date.now() - cached.fetchedAt < GLOBAL_CACHE_TTL_MS
-  ) {
-    return cached.config;
-  }
-
-  if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return cached?.config || null;
-  }
-
-  if (!forceRefresh && inFlightGlobalBgPromise) {
-    return inFlightGlobalBgPromise;
-  }
-
-  const runFetch = async (): Promise<SiteBackgroundConfig | null> => {
-    let timerId: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const ref = doc(db, 'siteSettings', 'siteBackground');
-      const snap = await Promise.race([
-        getDoc(ref),
-        new Promise<null>((resolve) => {
-          timerId = setTimeout(() => resolve(null), 4000);
-        }),
-      ]);
-      if (timerId) clearTimeout(timerId);
-      if (!snap) {
-        return cached?.config || null;
-      }
-      if (!snap.exists()) {
-        // Cache empty check briefly using default so anonymous visitors don't re-read immediately
-        writeGlobalBgCache({
-          config: DEFAULT_SITE_BACKGROUND,
-          version: 1,
-          fetchedAt: Date.now(),
-        });
-        return null;
-      }
-
-      const data = snap.data() as Record<string, unknown>;
-      const clean = sanitizeConfig({
-        mode: data.mode,
-        presetId: data.presetId,
-        customUrl: typeof data.customUrl === 'string' ? data.customUrl : '',
-      });
-      const version =
-        typeof data.version === 'number' && data.version >= 1
-          ? Math.floor(data.version)
-          : 1;
-
-      writeGlobalBgCache({
-        config: clean,
-        version,
-        fetchedAt: Date.now(),
-      });
-
-      // Apply global wallpaper for all visitors & persist compactly as local baseline
-      try {
-        if (clean.mode === 'preset' && clean.presetId === 'default') {
-          window.localStorage.removeItem(STORAGE_KEY);
-        } else if (clean.customUrl.length <= MAX_GLOBAL_BG_DATA_URL_CHARS) {
-          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(clean));
-        }
-      } catch {
-        // Non-fatal if localStorage is full
-      }
-
-      broadcastBackgroundChange(clean);
-      return clean;
-    } catch (error) {
-      if (timerId) clearTimeout(timerId);
-      if (!isFirestoreOfflineError(error)) {
-        console.warn('Global background fetch skipped:', error);
-      }
-      return cached?.config || null;
-    } finally {
-      inFlightGlobalBgPromise = null;
-    }
-  };
-
-  inFlightGlobalBgPromise = runFetch();
-  return inFlightGlobalBgPromise;
-}
-
-/**
- * Publishes the wallpaper globally to Firestore `siteSettings/siteBackground`
- * so all visitors receive the updated background. Strictly restricted to verified admins.
- */
-export async function saveGlobalSiteBackground(
-  config: SiteBackgroundConfig
-): Promise<SaveBackgroundResult> {
-  const user = auth.currentUser;
-  if (!isVerifiedAdminUser(user) || !user) {
-    return {
-      ok: false,
-      error: 'هذه الصلاحية متاحة لمالك الموقع (المشرف) الموثّق فقط.',
-    };
-  }
-
-  const clean = sanitizeConfig(config);
-  const safeCustomUrl = clean.mode === 'preset' ? '' : clean.customUrl.trim();
-
-  if (clean.mode === 'upload') {
-    if (
-      !safeCustomUrl.startsWith('data:image/jpeg;base64,') &&
-      !safeCustomUrl.startsWith('data:image/jpg;base64,') &&
-      !safeCustomUrl.startsWith('data:image/png;base64,') &&
-      !safeCustomUrl.startsWith('data:image/webp;base64,')
-    ) {
-      return {
-        ok: false,
-        error: 'صيغة الصورة غير مدعومة للنشر العام. استخدم JPG أو PNG أو WebP.',
-      };
-    }
-    if (safeCustomUrl.length > MAX_GLOBAL_BG_DATA_URL_CHARS) {
-      return {
-        ok: false,
-        error:
-          'حجم الصورة أكبر من الحد المسموح للنشر العام على السحابة. اختر صورة أبسط أو استخدم رابط صورة مباشر (URL).',
-      };
-    }
-  }
-
-  if (clean.mode === 'url') {
-    if (safeCustomUrl.length === 0 || safeCustomUrl.length > 2000 || !isValidBackgroundImageUrl(safeCustomUrl)) {
-      return {
-        ok: false,
-        error: 'رابط الصورة غير صالح للنشر العام. أدخل رابطاً مباشراً يبدأ بـ https:// أو http://',
-      };
-    }
-  }
-
-  const ref = doc(db, 'siteSettings', 'siteBackground');
-  try {
-    const existingSnap = await getDoc(ref);
-    if (existingSnap.exists()) {
-      const prevData = existingSnap.data() as Record<string, unknown>;
-      const prevVersion =
-        typeof prevData.version === 'number' && prevData.version >= 1
-          ? Math.floor(prevData.version)
-          : 1;
-      const nextVersion = Math.min(1_000_000, prevVersion + 1);
-      await updateDoc(ref, {
-        mode: clean.mode,
-        presetId: clean.presetId,
-        customUrl: safeCustomUrl,
-        version: nextVersion,
-        updatedByUid: user.uid,
-        updatedAt: serverTimestamp(),
-      });
-      writeGlobalBgCache({
-        config: { ...clean, customUrl: safeCustomUrl },
-        version: nextVersion,
-        fetchedAt: Date.now(),
-      });
-    } else {
-      await setDoc(ref, {
-        settingId: 'siteBackground',
-        mode: clean.mode,
-        presetId: clean.presetId,
-        customUrl: safeCustomUrl,
-        version: 1,
-        isPublic: true,
-        updatedByUid: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      writeGlobalBgCache({
-        config: { ...clean, customUrl: safeCustomUrl },
-        version: 1,
-        fetchedAt: Date.now(),
-      });
-    }
-
-    // Mirror locally immediately
-    saveSiteBackground({ ...clean, customUrl: safeCustomUrl });
-    return { ok: true };
-  } catch (error) {
-    const code =
-      typeof error === 'object' && error !== null && 'code' in error
-        ? String((error as { code?: unknown }).code || '')
-        : '';
-    if (code === 'resource-exhausted') {
-      return {
-        ok: false,
-        error: 'تم بلوغ حد حصة Firestore مؤقتاً. حاول لاحقاً أو استخدم رابط صورة خفيف.',
-      };
-    }
-    if (code === 'permission-denied') {
-      return {
-        ok: false,
-        error: 'تم رفض الحفظ السحابي. تأكد من تسجيل الدخول بحساب المشرف الموثّق.',
-      };
-    }
-    return {
-      ok: false,
-      error: isFirestoreOfflineError(error)
-        ? 'أنت غير متصل بالإنترنت حالياً. لم يُنشر التحديث للجميع.'
-        : 'تعذّر نشر الخلفية العامة في السحابة. حاول مجدداً.',
-    };
-  }
-}
-
-/**
- * Compresses a user-selected image file into a compact JPEG Data URL safe for localStorage or Firestore.
+ * Compresses a user-selected image file into a compact JPEG Data URL safe for localStorage.
  */
 export async function compressImageFileToDataUrl(
-  file: File,
-  maxChars: number = MAX_DATA_URL_CHARS
+  file: File
 ): Promise<{ ok: true; dataUrl: string; sizeKb: number } | { ok: false; error: string }> {
   if (!file.type.startsWith('image/')) {
     return { ok: false, error: 'الملف المختار ليس صورة صالحة. يرجى اختيار PNG أو JPG أو WebP.' };
@@ -531,21 +245,12 @@ export async function compressImageFileToDataUrl(
     const rawDataUrl = await readAsDataUrl(file);
     const img = await loadImage(rawDataUrl);
 
-    const attempts: Array<{ maxDim: number; quality: number }> =
-      maxChars <= MAX_GLOBAL_BG_DATA_URL_CHARS
-        ? [
-            { maxDim: 1280, quality: 0.72 },
-            { maxDim: 1080, quality: 0.62 },
-            { maxDim: 960, quality: 0.54 },
-            { maxDim: 820, quality: 0.46 },
-            { maxDim: 720, quality: 0.4 },
-          ]
-        : [
-            { maxDim: 1600, quality: 0.8 },
-            { maxDim: 1366, quality: 0.72 },
-            { maxDim: 1152, quality: 0.62 },
-            { maxDim: 960, quality: 0.54 },
-          ];
+    const attempts: Array<{ maxDim: number; quality: number }> = [
+      { maxDim: 1600, quality: 0.8 },
+      { maxDim: 1366, quality: 0.72 },
+      { maxDim: 1152, quality: 0.62 },
+      { maxDim: 960, quality: 0.54 },
+    ];
 
     for (const attempt of attempts) {
       const scale = Math.min(1, attempt.maxDim / Math.max(img.width, img.height, 1));
@@ -560,7 +265,7 @@ export async function compressImageFileToDataUrl(
       }
       ctx.drawImage(img, 0, 0, targetW, targetH);
       const compressed = canvas.toDataURL('image/jpeg', attempt.quality);
-      if (compressed.length <= maxChars) {
+      if (compressed.length <= MAX_DATA_URL_CHARS) {
         const approxBytes = Math.round((compressed.length * 3) / 4);
         return { ok: true, dataUrl: compressed, sizeKb: Math.max(1, Math.round(approxBytes / 1024)) };
       }

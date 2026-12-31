@@ -12,7 +12,6 @@ import {
   AlertCircle,
   Loader2,
   CheckCircle2,
-  Globe,
 } from 'lucide-react';
 import {
   SITE_STYLES,
@@ -22,8 +21,6 @@ import {
 import {
   compressImageFileToDataUrl,
   isValidBackgroundImageUrl,
-  MAX_GLOBAL_BG_DATA_URL_CHARS,
-  saveGlobalSiteBackground,
   SITE_BACKGROUND_PRESETS,
   SiteBackgroundPresetId,
   useSiteBackground,
@@ -35,7 +32,6 @@ interface StyleSelectorModalProps {
   onSelectStyle: (styleId: SiteStyleId) => void;
   onClose: () => void;
   sampleCovers?: string[];
-  isActiveAdmin?: boolean;
 }
 
 const StyleMiniaturePreview: React.FC<{
@@ -176,14 +172,12 @@ export const StyleSelectorModal: React.FC<StyleSelectorModalProps> = ({
   onSelectStyle,
   onClose,
   sampleCovers = [],
-  isActiveAdmin = false,
 }) => {
   const [activeTab, setActiveTab] = useState<'styles' | 'background'>('styles');
   const [bgConfig, updateBackground, resetBackground] = useSiteBackground();
   const [urlInput, setUrlInput] = useState<string>('');
   const [previewError, setPreviewError] = useState<boolean>(false);
   const [isCompressing, setIsCompressing] = useState<boolean>(false);
-  const [isPublishingGlobal, setIsPublishingGlobal] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -221,20 +215,16 @@ export const StyleSelectorModal: React.FC<StyleSelectorModalProps> = ({
     setStatusMessage(null);
     setIsCompressing(true);
     try {
-      const compressed = await compressImageFileToDataUrl(
-        file,
-        isActiveAdmin ? MAX_GLOBAL_BG_DATA_URL_CHARS : undefined
-      );
+      const compressed = await compressImageFileToDataUrl(file);
       if (compressed.ok === false) {
         setStatusMessage({ type: 'error', text: compressed.error });
         return;
       }
-      const nextCfg = {
-        mode: 'upload' as const,
+      const res = updateBackground({
+        mode: 'upload',
         presetId: bgConfig.presetId,
         customUrl: compressed.dataUrl,
-      };
-      const res = updateBackground(nextCfg);
+      });
       if (res.ok) {
         setUrlInput('');
         setStatusMessage({
@@ -286,28 +276,6 @@ export const StyleSelectorModal: React.FC<StyleSelectorModalProps> = ({
       setStatusMessage({ type: 'success', text: 'تمت استعادة الخلفية الزرقاء الافتراضية بنجاح.' });
     } else {
       setStatusMessage({ type: 'error', text: res.error || 'تعذّرت استعادة الافتراضي.' });
-    }
-  };
-
-  const handlePublishGlobal = async () => {
-    if (!isActiveAdmin) return;
-    setStatusMessage(null);
-    setIsPublishingGlobal(true);
-    try {
-      const res = await saveGlobalSiteBackground(bgConfig);
-      if (res.ok) {
-        setStatusMessage({
-          type: 'success',
-          text: 'تم تعميم الخلفية الحالية في السحابة لجميع المستخدمين بنجاح!',
-        });
-      } else {
-        setStatusMessage({
-          type: 'error',
-          text: res.error || 'تعذّر تعميم الخلفية لجميع المستخدمين.',
-        });
-      }
-    } finally {
-      setIsPublishingGlobal(false);
     }
   };
 
@@ -495,74 +463,35 @@ export const StyleSelectorModal: React.FC<StyleSelectorModalProps> = ({
             )}
 
             {/* Quick Action Bar: Upload Image + Restore Default */}
-            {isActiveAdmin ? (
-              <div className="space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <button
-                    type="button"
-                    disabled={isCompressing}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="min-h-[52px] px-4 py-3 rounded-2xl bg-white hover:bg-sky-50 disabled:opacity-65 text-[#1b3268] font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg cursor-pointer transition-colors"
-                  >
-                    {isCompressing ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>جاري ضغط الصورة وحفظها...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Upload className="w-4 h-4" />
-                        <span>رفع صورة خلفية من الجهاز</span>
-                      </>
-                    )}
-                  </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                disabled={isCompressing}
+                onClick={() => fileInputRef.current?.click()}
+                className="min-h-[52px] px-4 py-3 rounded-2xl bg-white hover:bg-sky-50 disabled:opacity-65 text-[#1b3268] font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg cursor-pointer transition-colors"
+              >
+                {isCompressing ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>جاري ضغط الصورة وحفظها...</span>
+                  </>
+                ) : (
+                  <>
+                    <Upload className="w-4 h-4" />
+                    <span>رفع صورة خلفية من الجهاز</span>
+                  </>
+                )}
+              </button>
 
-                  <button
-                    type="button"
-                    onClick={handleResetDefault}
-                    className="min-h-[52px] px-4 py-3 rounded-2xl glass-pill glass-pill-hover text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
-                  >
-                    <RotateCcw className="w-4 h-4" />
-                    <span>استعادة الافتراضي</span>
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={isPublishingGlobal}
-                  onClick={() => {
-                    void handlePublishGlobal();
-                  }}
-                  className="w-full min-h-[48px] px-4 py-2.5 rounded-2xl bg-sky-950/60 hover:bg-sky-950/80 disabled:opacity-60 border border-white/40 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors shadow"
-                >
-                  {isPublishingGlobal ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>جاري تعميم الخلفية لجميع المستخدمين...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Globe className="w-4 h-4" />
-                      <span>حفظ وتعميم الخلفية الحالية لجميع المستخدمين</span>
-                    </>
-                  )}
-                </button>
-              </div>
-            ) : (
-              <div className="p-3.5 rounded-2xl bg-white/12 border border-white/25 text-xs text-sky-50 flex flex-wrap items-center justify-between gap-2">
-                <span>
-                  خلفية الموقع العامة تُدار تلقائياً من قِبل مالك المنصة للحفاظ على الهوية الموحّدة. يمكنك تجربة عرض محلي مؤقت على جهازك فقط.
-                </span>
-                <button
-                  type="button"
-                  onClick={handleResetDefault}
-                  className="px-3 py-1.5 rounded-full glass-pill glass-pill-hover text-white font-bold text-[11px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  <span>استعادة الافتراضي</span>
-                </button>
-              </div>
-            )}
+              <button
+                type="button"
+                onClick={handleResetDefault}
+                className="min-h-[52px] px-4 py-3 rounded-2xl glass-pill glass-pill-hover text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span>استعادة الافتراضي</span>
+              </button>
+            </div>
 
             {/* Direct Image URL with Live Preview */}
             <form

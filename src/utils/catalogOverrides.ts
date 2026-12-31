@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -75,8 +76,12 @@ const CATALOG_OVERRIDES_COLLECTION = 'catalogOverrides';
 const SEASON_OVERRIDES_COLLECTION = 'seasonOverrides';
 const CATALOG_OVERRIDES_STORAGE_KEY = 'aniverse_catalog_overrides_v1';
 const SEASON_OVERRIDES_STORAGE_KEY = 'aniverse_season_overrides_v1';
+const CATALOG_OVERRIDES_META_KEY = 'aniverse_catalog_overrides_meta_v1';
 export const CATALOG_OVERRIDES_UPDATED_EVENT = 'aniverse_catalog_overrides_updated';
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+const OVERRIDES_QUERY_LIMIT = 150;
+const OVERRIDES_CACHE_TTL_MS = 5 * 60 * 1000;
+const OVERRIDES_TIMEOUT_MS = 6500;
 
 function readLocalJson<T>(key: string, fallback: T): T {
   if (typeof window === 'undefined') return fallback;
@@ -89,15 +94,14 @@ function readLocalJson<T>(key: string, fallback: T): T {
   }
 }
 
-const MAX_LOCAL_MIRROR_CHARS = 1_200_000;
+const MAX_LOCAL_MIRROR_CHARS = 1_500_000;
 
 function writeLocalJson<T>(key: string, data: T): void {
   if (typeof window === 'undefined') return;
   try {
     const serialized = JSON.stringify(data);
     if (serialized.length > MAX_LOCAL_MIRROR_CHARS) {
-      // Avoid starving browser localStorage quota; full dataset stays live in memory & Firestore.
-      localStorage.removeItem(key);
+      // Keep existing cache rather than wiping it blindly when serialized size grows.
       return;
     }
     localStorage.setItem(key, serialized);
@@ -105,15 +109,28 @@ function writeLocalJson<T>(key: string, data: T): void {
     const isQuota =
       e instanceof DOMException &&
       (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED');
-    try {
-      localStorage.removeItem(key);
-    } catch {
-      // ignore storage cleanup errors
-    }
     if (!isQuota) {
       console.warn(`Could not cache ${key} locally (cloud sync remains active):`, e);
     }
   }
+}
+
+function withOverridesTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error('OVERRIDES_SYNC_TIMEOUT'));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 let inMemoryCatalogOverrides: Record<string, CatalogOverrideRecord> = readLocalJson(
@@ -124,6 +141,11 @@ let inMemorySeasonOverrides: Record<string, SeasonOverrideRecord> = readLocalJso
   SEASON_OVERRIDES_STORAGE_KEY,
   {}
 );
+let overridesLastSyncedAt: number | null = (() => {
+  const meta = readLocalJson<{ lastSyncedAt?: number }>(CATALOG_OVERRIDES_META_KEY, {});
+  return typeof meta.lastSyncedAt === 'number' ? meta.lastSyncedAt : null;
+})();
+let inFlightOverridesSync: Promise<void> | null = null;
 
 function dispatchOverridesUpdated(): void {
   if (typeof window === 'undefined') return;
@@ -208,42 +230,93 @@ function docToSeasonOverride(
   };
 }
 
-export async function syncCatalogOverridesFromCloud(): Promise<void> {
+export async function syncCatalogOverridesFromCloud(
+  options: { forceRefresh?: boolean } = {}
+): Promise<void> {
   if (typeof window === 'undefined') return;
-  try {
-    const [catSnap, seasonSnap] = await Promise.all([
-      getDocs(query(collection(db, CATALOG_OVERRIDES_COLLECTION), where('isPublic', '==', true))),
-      getDocs(query(collection(db, SEASON_OVERRIDES_COLLECTION), where('isPublic', '==', true))),
-    ]);
+  const forceRefresh = Boolean(options.forceRefresh);
+  const hasCachedOverrides =
+    Object.keys(inMemoryCatalogOverrides).length > 0 ||
+    Object.keys(inMemorySeasonOverrides).length > 0;
 
-    const nextCatalog: Record<string, CatalogOverrideRecord> = {};
-    catSnap.forEach((docSnap) => {
-      nextCatalog[docSnap.id] = docToCatalogOverride(docSnap.id, docSnap.data());
-    });
-
-    const nextSeasons: Record<string, SeasonOverrideRecord> = {};
-    seasonSnap.forEach((docSnap) => {
-      nextSeasons[docSnap.id] = docToSeasonOverride(docSnap.id, docSnap.data());
-    });
-
-    inMemoryCatalogOverrides = nextCatalog;
-    inMemorySeasonOverrides = nextSeasons;
-    writeLocalJson(CATALOG_OVERRIDES_STORAGE_KEY, nextCatalog);
-    writeLocalJson(SEASON_OVERRIDES_STORAGE_KEY, nextSeasons);
-    dispatchOverridesUpdated();
-  } catch (error) {
-    console.warn('Catalog overrides cloud sync skipped or failed:', error);
+  if (
+    !forceRefresh &&
+    hasCachedOverrides &&
+    overridesLastSyncedAt !== null &&
+    Date.now() - overridesLastSyncedAt < OVERRIDES_CACHE_TTL_MS
+  ) {
+    return;
   }
+
+  if (inFlightOverridesSync && !forceRefresh) {
+    return inFlightOverridesSync;
+  }
+
+  const run = (async () => {
+    try {
+      const [catSnap, seasonSnap] = await withOverridesTimeout(
+        Promise.all([
+          getDocs(
+            query(
+              collection(db, CATALOG_OVERRIDES_COLLECTION),
+              where('isPublic', '==', true),
+              limit(OVERRIDES_QUERY_LIMIT)
+            )
+          ),
+          getDocs(
+            query(
+              collection(db, SEASON_OVERRIDES_COLLECTION),
+              where('isPublic', '==', true),
+              limit(OVERRIDES_QUERY_LIMIT)
+            )
+          ),
+        ]),
+        OVERRIDES_TIMEOUT_MS
+      );
+
+      const nextCatalog: Record<string, CatalogOverrideRecord> = {};
+      catSnap.forEach((docSnap) => {
+        nextCatalog[docSnap.id] = docToCatalogOverride(docSnap.id, docSnap.data());
+      });
+
+      const nextSeasons: Record<string, SeasonOverrideRecord> = {};
+      seasonSnap.forEach((docSnap) => {
+        nextSeasons[docSnap.id] = docToSeasonOverride(docSnap.id, docSnap.data());
+      });
+
+      const isAdmin = isVerifiedAdminUser(auth.currentUser);
+      if (Object.keys(nextCatalog).length > 0 || Object.keys(inMemoryCatalogOverrides).length === 0 || isAdmin) {
+        inMemoryCatalogOverrides = nextCatalog;
+        writeLocalJson(CATALOG_OVERRIDES_STORAGE_KEY, nextCatalog);
+      }
+      if (Object.keys(nextSeasons).length > 0 || Object.keys(inMemorySeasonOverrides).length === 0 || isAdmin) {
+        inMemorySeasonOverrides = nextSeasons;
+        writeLocalJson(SEASON_OVERRIDES_STORAGE_KEY, nextSeasons);
+      }
+      overridesLastSyncedAt = Date.now();
+      writeLocalJson(CATALOG_OVERRIDES_META_KEY, { lastSyncedAt: overridesLastSyncedAt });
+      dispatchOverridesUpdated();
+    } catch (error) {
+      console.warn('Catalog overrides cloud sync skipped or failed (cache preserved):', error);
+    } finally {
+      inFlightOverridesSync = null;
+    }
+  })();
+
+  inFlightOverridesSync = run;
+  return run;
 }
 
 export function attachCatalogOverridesRealtimeListener(): () => void {
   const qCatalog = query(
     collection(db, CATALOG_OVERRIDES_COLLECTION),
-    where('isPublic', '==', true)
+    where('isPublic', '==', true),
+    limit(OVERRIDES_QUERY_LIMIT)
   );
   const qSeason = query(
     collection(db, SEASON_OVERRIDES_COLLECTION),
-    where('isPublic', '==', true)
+    where('isPublic', '==', true),
+    limit(OVERRIDES_QUERY_LIMIT)
   );
 
   const unsubCat = onSnapshot(
@@ -253,12 +326,17 @@ export function attachCatalogOverridesRealtimeListener(): () => void {
       snap.forEach((docSnap) => {
         next[docSnap.id] = docToCatalogOverride(docSnap.id, docSnap.data());
       });
-      inMemoryCatalogOverrides = next;
-      writeLocalJson(CATALOG_OVERRIDES_STORAGE_KEY, next);
-      dispatchOverridesUpdated();
+      const isAdmin = isVerifiedAdminUser(auth.currentUser);
+      if (Object.keys(next).length > 0 || Object.keys(inMemoryCatalogOverrides).length === 0 || isAdmin) {
+        inMemoryCatalogOverrides = next;
+        writeLocalJson(CATALOG_OVERRIDES_STORAGE_KEY, next);
+        overridesLastSyncedAt = Date.now();
+        writeLocalJson(CATALOG_OVERRIDES_META_KEY, { lastSyncedAt: overridesLastSyncedAt });
+        dispatchOverridesUpdated();
+      }
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, CATALOG_OVERRIDES_COLLECTION);
+      console.warn('Catalog overrides realtime listener warning (cache preserved):', error);
     }
   );
 
@@ -269,12 +347,17 @@ export function attachCatalogOverridesRealtimeListener(): () => void {
       snap.forEach((docSnap) => {
         next[docSnap.id] = docToSeasonOverride(docSnap.id, docSnap.data());
       });
-      inMemorySeasonOverrides = next;
-      writeLocalJson(SEASON_OVERRIDES_STORAGE_KEY, next);
-      dispatchOverridesUpdated();
+      const isAdmin = isVerifiedAdminUser(auth.currentUser);
+      if (Object.keys(next).length > 0 || Object.keys(inMemorySeasonOverrides).length === 0 || isAdmin) {
+        inMemorySeasonOverrides = next;
+        writeLocalJson(SEASON_OVERRIDES_STORAGE_KEY, next);
+        overridesLastSyncedAt = Date.now();
+        writeLocalJson(CATALOG_OVERRIDES_META_KEY, { lastSyncedAt: overridesLastSyncedAt });
+        dispatchOverridesUpdated();
+      }
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, SEASON_OVERRIDES_COLLECTION);
+      console.warn('Season overrides realtime listener warning (cache preserved):', error);
     }
   );
 

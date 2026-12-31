@@ -44,17 +44,58 @@ const FEED_OPTIONS: Array<{ key: TmdbFeedKey; label: string }> = [
   { key: 'top_rated', label: 'الأعلى تقييماً' },
 ];
 
+const TMDB_TV_CACHE_PREFIX = 'aniverse_tmdb_tv_cache_v1_';
+const TMDB_TV_CACHE_TTL_MS = 10 * 60 * 1000;
+
+interface CachedTmdbFeed {
+  savedAt: number;
+  totalPages: number;
+  shows: TmdbTvItem[];
+}
+
+function readTmdbFeedCache(feedKey: TmdbFeedKey): CachedTmdbFeed | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(`${TMDB_TV_CACHE_PREFIX}${feedKey}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedTmdbFeed>;
+    if (!Array.isArray(parsed?.shows) || parsed.shows.length === 0) return null;
+    return {
+      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : 0,
+      totalPages: typeof parsed.totalPages === 'number' ? Math.max(1, parsed.totalPages) : 1,
+      shows: parsed.shows,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeTmdbFeedCache(feedKey: TmdbFeedKey, shows: TmdbTvItem[], totalPages: number): void {
+  if (typeof window === 'undefined' || shows.length === 0) return;
+  try {
+    const payload: CachedTmdbFeed = {
+      savedAt: Date.now(),
+      totalPages: Math.max(1, totalPages),
+      shows: shows.slice(0, 40),
+    };
+    localStorage.setItem(`${TMDB_TV_CACHE_PREFIX}${feedKey}`, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export const TmdbTrendingTvSection: React.FC = () => {
   const [feed, setFeed] = useState<TmdbFeedKey>('trending');
   const [searchInput, setSearchInput] = useState<string>('');
   const [activeQuery, setActiveQuery] = useState<string>('');
   const [page, setPage] = useState<number>(1);
   const [totalPages, setTotalPages] = useState<number>(1);
-  const [shows, setShows] = useState<TmdbTvItem[]>([]);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [shows, setShows] = useState<TmdbTvItem[]>(() => readTmdbFeedCache('trending')?.shows || []);
+  const [loading, setLoading] = useState<boolean>(() => !(readTmdbFeedCache('trending')?.shows.length));
   const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [tmdbConfigured, setTmdbConfigured] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [usingCacheNote, setUsingCacheNote] = useState<string | null>(null);
 
   // Selected show modal & live NexStream playback state
   const [selectedShow, setSelectedShow] = useState<TmdbTvItem | null>(null);
@@ -75,15 +116,29 @@ export const TmdbTrendingTvSection: React.FC = () => {
       append: boolean;
       signal?: AbortSignal;
     }) => {
+      const trimmedQ = opts.nextQuery.trim();
+      const cachedFeed = !trimmedQ && opts.nextPage === 1 && !opts.append
+        ? readTmdbFeedCache(opts.nextFeed)
+        : null;
+
       if (opts.append) {
         setLoadingMore(true);
-      } else {
+      } else if (!cachedFeed) {
         setLoading(true);
+      } else {
+        setShows(cachedFeed.shows);
+        setTotalPages(cachedFeed.totalPages);
+        setLoading(false);
       }
       setErrorMsg(null);
+      setUsingCacheNote(null);
+
+      // Serve fresh local cache immediately without unnecessary backend calls
+      if (cachedFeed && Date.now() - cachedFeed.savedAt < TMDB_TV_CACHE_TTL_MS) {
+        return;
+      }
 
       try {
-        const trimmedQ = opts.nextQuery.trim();
         const url = trimmedQ
           ? `/api/tmdb/search?type=tv&query=${encodeURIComponent(trimmedQ)}`
           : `/api/tmdb/discover?category=tv&feed=${encodeURIComponent(opts.nextFeed)}&page=${opts.nextPage}`;
@@ -92,22 +147,24 @@ export const TmdbTrendingTvSection: React.FC = () => {
         const data = await res.json().catch(() => null);
 
         if (!res.ok || !data?.ok) {
-          setErrorMsg('تعذّر جلب قائمة المسلسلات من TMDB حالياً.');
-          if (!opts.append) setShows([]);
+          if (cachedFeed) {
+            setUsingCacheNote('تم عرض المسلسلات المحفوظة مؤقتاً بسبب تعذّر تحديث TMDB حالياً.');
+          } else {
+            setErrorMsg('تعذّر جلب قائمة المسلسلات من TMDB حالياً.');
+            if (!opts.append) setShows([]);
+          }
           return;
         }
 
         if (data.configured === false) {
           setTmdbConfigured(false);
-          setShows([]);
+          if (!cachedFeed) setShows([]);
           return;
         }
 
         setTmdbConfigured(true);
-        const rawList: Array<Record<string, unknown>> = trimmedQ
-          ? Array.isArray(data.results)
-            ? data.results
-            : []
+        const rawList: Array<Record<string, unknown>> = Array.isArray(data.results)
+          ? data.results
           : Array.isArray(data.items)
           ? data.items
           : [];
@@ -133,6 +190,11 @@ export const TmdbTrendingTvSection: React.FC = () => {
           }))
           .filter((item) => Boolean(item.title));
 
+        if (normalized.length === 0 && cachedFeed) {
+          setUsingCacheNote('تم الاحتفاظ بآخر قائمة محفوظة لأن TMDB أعاد نتيجة فارغة مؤقتاً.');
+          return;
+        }
+
         if (opts.append) {
           setShows((prev) => {
             const seen = new Set(prev.map((s) => s.tmdbId));
@@ -143,11 +205,23 @@ export const TmdbTrendingTvSection: React.FC = () => {
           setShows(normalized);
         }
 
+        const nextTotalPages = trimmedQ ? 1 : Math.max(1, Number(data.totalPages || 1));
         setPage(opts.nextPage);
-        setTotalPages(trimmedQ ? 1 : Math.max(1, Number(data.totalPages || 1)));
+        setTotalPages(nextTotalPages);
+
+        if (!trimmedQ && opts.nextPage === 1 && !opts.append && normalized.length > 0) {
+          writeTmdbFeedCache(opts.nextFeed, normalized, nextTotalPages);
+        }
+        if (data.stale) {
+          setUsingCacheNote('يتم عرض نسخة مخبأة مؤقتاً من الخادم لحين استقرار الاتصال بـ TMDB.');
+        }
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setErrorMsg('حدث خطأ أثناء الاتصال بالخادم لجلب مسلسلات TMDB.');
+        if (cachedFeed) {
+          setUsingCacheNote('تم عرض المسلسلات المحفوظة مؤقتاً بسبب بطء أو انقطاع الاتصال.');
+        } else {
+          setErrorMsg('حدث خطأ أثناء الاتصال بالخادم لجلب مسلسلات TMDB.');
+        }
       } finally {
         setLoading(false);
         setLoadingMore(false);
@@ -336,6 +410,14 @@ export const TmdbTrendingTvSection: React.FC = () => {
               أضف المتغير <code className="font-mono bg-white/15 px-1.5 py-0.5 rounded" dir="ltr">TMDB_API_KEY</code> في إعدادات الأسرار (<span className="font-bold">Settings → Secrets</span>) بجانب <code className="font-mono bg-white/15 px-1.5 py-0.5 rounded" dir="ltr">NEXSTREAM_API_KEY</code> لتظهر المسلسلات الرائجة تلقائياً هنا.
             </p>
           </div>
+        </div>
+      )}
+
+      {/* Cached Data Subtle Notice */}
+      {usingCacheNote && tmdbConfigured && !loading && (
+        <div className="px-4 py-2.5 rounded-xl glass-pill text-white/95 text-xs font-bold flex items-center gap-2">
+          <AlertCircle className="w-3.5 h-3.5 text-sky-100 shrink-0" />
+          <span>{usingCacheNote}</span>
         </div>
       )}
 

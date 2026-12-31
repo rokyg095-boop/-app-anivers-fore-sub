@@ -153,16 +153,16 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
     const previewStrip = orderedWorks.slice(0, 6);
     return (
       <section className="relative w-full overflow-hidden border-b border-white/25 pt-16 lg:pt-20">
-        {/* Light Transparent Atmosphere */}
+        {/* Soft Blue Glass Atmosphere */}
         <div className="absolute inset-0 pointer-events-none overflow-hidden">
           <img
             src={artSrc}
             alt=""
             aria-hidden="true"
-            className="w-full h-full object-cover scale-105 opacity-25 brightness-110 saturate-125 transition-all duration-700"
+            className="w-full h-full object-cover scale-125 blur-3xl opacity-30 saturate-125 transition-all duration-700"
             referrerPolicy="no-referrer"
           />
-          <div className="absolute inset-0 bg-gradient-to-t from-sky-950/35 via-transparent to-sky-950/15" />
+          <div className="absolute inset-0 bg-gradient-to-t from-[#1a438d]/75 via-[#2c6cc4]/42 to-[#1f4fa2]/52" />
         </div>
 
         <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8 sm:pt-12 pb-8 space-y-8">

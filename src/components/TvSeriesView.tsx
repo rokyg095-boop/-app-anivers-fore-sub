@@ -12,13 +12,20 @@ import {
   Plus,
   MonitorPlay,
   Globe,
+  AlertCircle,
+  RefreshCw,
 } from 'lucide-react';
 import { DubSeries, DubEpisode } from '../data/mockData';
 import { getCustomEpisodeSource, SOURCES_UPDATED_EVENT } from '../utils/videoSource';
-import { CUSTOM_WORKS_UPDATED_EVENT } from '../utils/customWorks';
+import {
+  CUSTOM_WORKS_UPDATED_EVENT,
+  getCustomWorksSyncStatus,
+  syncCustomWorksFromCloud,
+} from '../utils/customWorks';
 import {
   CATALOG_OVERRIDES_UPDATED_EVENT,
   getEffectiveWorksByCategory,
+  syncCatalogOverridesFromCloud,
 } from '../utils/catalogOverrides';
 import { NexstreamTvSection } from './NexstreamTvSection';
 import { TmdbTrendingTvSection } from './TmdbTrendingTvSection';
@@ -30,7 +37,7 @@ import {
 interface TvSeriesViewProps {
   onSelectSeries: (series: DubSeries) => void;
   onPlayEpisode: (episode: DubEpisode, series: DubSeries) => void;
-  onOpenAdmin?: () => void;
+  onOpenAdmin: () => void;
   isOwnerAdmin?: boolean;
   onOpenCreateWork?: () => void;
 }
@@ -50,12 +57,21 @@ export const TvSeriesView: React.FC<TvSeriesViewProps> = ({
   const [inlineEpisode, setInlineEpisode] = useState<number>(1);
   const [showNexstreamInline, setShowNexstreamInline] = useState<boolean>(true);
   const [, setVersionTick] = useState<number>(0);
+  const [isRetrying, setIsRetrying] = useState<boolean>(false);
 
   useEffect(() => {
     const onUpdate = () => setVersionTick((v) => v + 1);
     window.addEventListener(SOURCES_UPDATED_EVENT, onUpdate);
     window.addEventListener(CUSTOM_WORKS_UPDATED_EVENT, onUpdate);
     window.addEventListener(CATALOG_OVERRIDES_UPDATED_EVENT, onUpdate);
+
+    // Ensure TV view always reconciles with the unified cloud/cache source when opened directly.
+    const currentStatus = getCustomWorksSyncStatus();
+    if (currentStatus.state === 'idle') {
+      void syncCustomWorksFromCloud();
+      void syncCatalogOverridesFromCloud();
+    }
+
     return () => {
       window.removeEventListener(SOURCES_UPDATED_EVENT, onUpdate);
       window.removeEventListener(CUSTOM_WORKS_UPDATED_EVENT, onUpdate);
@@ -63,7 +79,81 @@ export const TvSeriesView: React.FC<TvSeriesViewProps> = ({
     };
   }, []);
 
+  const handleRetrySync = async () => {
+    if (isRetrying) return;
+    setIsRetrying(true);
+    try {
+      await Promise.all([
+        syncCustomWorksFromCloud({ forceRefresh: true }),
+        syncCatalogOverridesFromCloud({ forceRefresh: true }),
+      ]);
+    } finally {
+      setIsRetrying(false);
+    }
+  };
+
   const allTvWorks = getEffectiveWorksByCategory('tv');
+  const syncStatus = getCustomWorksSyncStatus();
+  const hasSyncWarning =
+    syncStatus.state === 'quota_exceeded' ||
+    syncStatus.state === 'permission_denied' ||
+    syncStatus.state === 'timeout' ||
+    syncStatus.state === 'offline' ||
+    syncStatus.state === 'stale_cache' ||
+    syncStatus.state === 'error';
+
+  const diagnosticTitle = (() => {
+    switch (syncStatus.state) {
+      case 'loading':
+        return 'جاري تحميل المسلسلات التلفزيونية...';
+      case 'quota_exceeded':
+        return 'تم بلوغ حد القراءة اليومي لقاعدة البيانات مؤقتاً';
+      case 'permission_denied':
+        return 'تعذّر قراءة المسلسلات بسبب صلاحيات الوصول';
+      case 'timeout':
+        return 'تأخرت استجابة قاعدة البيانات';
+      case 'offline':
+        return 'تعذّر الاتصال بقاعدة البيانات حالياً';
+      case 'stale_cache':
+        return 'يتم عرض آخر نسخة محفوظة محلياً';
+      case 'empty_cloud':
+        return syncStatus.totalCount > 0
+          ? 'لا توجد مسلسلات تحت تصنيف المسلسلات (tv)'
+          : 'لم تُنشر مسلسلات في قاعدة البيانات بعد';
+      case 'error':
+        return 'تعذّر تحديث قائمة المسلسلات';
+      default:
+        return 'قسم المسلسلات التلفزيونية جاهز لإضافة الأعمال';
+    }
+  })();
+
+  const diagnosticDetail = (() => {
+    if (syncStatus.messageAr) return syncStatus.messageAr;
+    return 'لم تُضف مسلسلات تلفزيونية بعد. إذا كانت تظهر في المعاينة ولا تظهر هنا، فتأكد من نشر آخر نسخة ومن حفظ المسلسلات ضمن السحابة وليس محلياً فقط.';
+  })();
+
+  const diagnosticBadgeLabel = (() => {
+    switch (syncStatus.state) {
+      case 'quota_exceeded':
+        return 'حد القراءة اليومي';
+      case 'permission_denied':
+        return 'صلاحيات القراءة';
+      case 'timeout':
+        return 'مهلة الاتصال';
+      case 'offline':
+        return 'انقطاع اتصال';
+      case 'stale_cache':
+        return 'كاش محلي';
+      case 'empty_cloud':
+        return 'تباين نسخة/تصنيف';
+      case 'loading':
+        return 'جاري المزامنة';
+      case 'error':
+        return 'خطأ مؤقت';
+      default:
+        return '';
+    }
+  })();
 
   if (allTvWorks.length === 0) {
     return (
@@ -81,39 +171,68 @@ export const TvSeriesView: React.FC<TvSeriesViewProps> = ({
           </p>
         </div>
 
-        <div className="rounded-[28px] glass-azure-panel p-8 sm:p-14 text-center space-y-4">
+        <div className="rounded-[28px] glass-azure-panel p-6 sm:p-12 text-center space-y-4">
           <div className="w-16 h-16 rounded-2xl bg-white/22 border border-white/40 flex items-center justify-center mx-auto text-white">
-            <Clapperboard className="w-8 h-8" />
+            {syncStatus.state === 'loading' || isRetrying ? (
+              <RefreshCw className="w-8 h-8 animate-spin" />
+            ) : hasSyncWarning ? (
+              <AlertCircle className="w-8 h-8" />
+            ) : (
+              <Clapperboard className="w-8 h-8" />
+            )}
           </div>
+
+          {diagnosticBadgeLabel && (
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full glass-pill text-[11px] font-bold text-white whitespace-nowrap shrink-0">
+              <span>{diagnosticBadgeLabel}</span>
+            </div>
+          )}
+
           <h2 className="text-xl sm:text-2xl font-black text-white">
-            قسم المسلسلات التلفزيونية جاهز لإضافة الأعمال
+            {diagnosticTitle}
           </h2>
-          <p className="text-xs sm:text-sm text-white/90 max-w-lg mx-auto leading-relaxed">
-            لم تُضف مسلسلات تلفزيونية بعد. ستظهر هنا جميع المسلسلات والمواسم والحلقات فور إضافتها ونشرها.
+          <p className="text-xs sm:text-sm text-white/90 max-w-xl mx-auto leading-relaxed">
+            {diagnosticDetail}
           </p>
 
-          {isOwnerAdmin && (
-            <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
-              {onOpenCreateWork && (
-                <button
-                  onClick={onOpenCreateWork}
-                  className="px-5 py-2.5 bg-white hover:bg-blue-50 text-[#2e58b8] rounded-full text-xs font-black inline-flex items-center gap-2 cursor-pointer shadow-sm transition-colors"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>إضافة مسلسل تلفزيوني جديد</span>
-                </button>
-              )}
-              {onOpenAdmin && (
+          {(syncStatus.state === 'empty_cloud' || syncStatus.state === 'idle') && (
+            <p className="text-[11px] sm:text-xs text-sky-100/90 max-w-lg mx-auto leading-relaxed">
+              تلميح سريع: تأكد من إعادة نشر آخر نسخة للموقع، ومن أن الأعمال المضافة محفوظة داخل تصنيف «مسلسلات» وليست في كاش المتصفح المحلي فقط.
+            </p>
+          )}
+
+          <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              disabled={isRetrying || syncStatus.state === 'loading'}
+              onClick={() => void handleRetrySync()}
+              className="px-5 py-2.5 bg-white hover:bg-blue-50 disabled:opacity-60 text-[#1b3268] rounded-full text-xs font-black inline-flex items-center gap-2 cursor-pointer shadow-sm transition-colors whitespace-nowrap shrink-0"
+            >
+              <RefreshCw className={`w-4 h-4 ${isRetrying || syncStatus.state === 'loading' ? 'animate-spin' : ''}`} />
+              <span>{isRetrying ? 'جاري إعادة المحاولة...' : 'إعادة المحاولة الآن'}</span>
+            </button>
+
+            {isOwnerAdmin && (
+              <>
+                {onOpenCreateWork && (
+                  <button
+                    onClick={onOpenCreateWork}
+                    className="px-5 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-black inline-flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>إضافة مسلسل تلفزيوني جديد</span>
+                  </button>
+                )}
                 <button
                   onClick={onOpenAdmin}
-                  className="px-5 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors"
+                  className="px-5 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-bold inline-flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap shrink-0"
                 >
                   <ShieldCheck className="w-4 h-4" />
                   <span>فتح لوحة المشرف</span>
                 </button>
-              )}
-            </div>
-          )}
+              </>
+            )}
+          </div>
         </div>
 
         <TmdbTrendingTvSection />
@@ -223,7 +342,7 @@ export const TvSeriesView: React.FC<TvSeriesViewProps> = ({
             />
           </div>
 
-          {isOwnerAdmin && onOpenAdmin && (
+          {isOwnerAdmin && (
             <button
               onClick={onOpenAdmin}
               className="px-4 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"
@@ -234,6 +353,25 @@ export const TvSeriesView: React.FC<TvSeriesViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Non-intrusive Cache / Sync Status Banner when series are already displayed */}
+      {hasSyncWarning && (
+        <div className="rounded-2xl glass-pill px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-white">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0 text-sky-100" />
+            <span className="font-bold leading-relaxed">{diagnosticDetail}</span>
+          </div>
+          <button
+            type="button"
+            disabled={isRetrying}
+            onClick={() => void handleRetrySync()}
+            className="px-3.5 py-1.5 rounded-full bg-white hover:bg-sky-50 disabled:opacity-60 text-[#1b3268] font-black text-[11px] flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRetrying ? 'animate-spin' : ''}`} />
+            <span>{isRetrying ? 'جاري التحديث...' : 'إعادة المحاولة'}</span>
+          </button>
+        </div>
+      )}
 
       {/* Genre Filters */}
       {availableGenres.length > 0 && (

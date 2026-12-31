@@ -21,7 +21,7 @@ import {
 interface MoviesViewProps {
   onSelectSeries: (series: DubSeries) => void;
   onPlayEpisode: (episode: DubEpisode, series: DubSeries) => void;
-  onOpenAdmin?: () => void;
+  onOpenAdmin: () => void;
   isOwnerAdmin?: boolean;
   onOpenCreateWork?: () => void;
 }
@@ -72,15 +72,13 @@ export const MoviesView: React.FC<MoviesViewProps> = ({
                   <span>إضافة فيلم بفيديو مباشر</span>
                 </button>
               )}
-              {onOpenAdmin && (
-                <button
-                  onClick={onOpenAdmin}
-                  className="px-5 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
-                >
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>فتح لوحة المشرف</span>
-                </button>
-              )}
+              <button
+                onClick={onOpenAdmin}
+                className="px-5 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-bold inline-flex items-center gap-2 cursor-pointer"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                <span>فتح لوحة المشرف</span>
+              </button>
             </div>
           )}
         </div>
@@ -152,7 +150,7 @@ export const MoviesView: React.FC<MoviesViewProps> = ({
             </button>
           )}
 
-          {isOwnerAdmin && onOpenAdmin && (
+          {isOwnerAdmin && (
             <button
               onClick={onOpenAdmin}
               className="px-4 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"

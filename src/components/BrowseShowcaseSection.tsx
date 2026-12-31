@@ -562,30 +562,30 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
             aria-modal="true"
             aria-label="التصفح العرضي التفاعلي"
           >
-            {/* Sky-Blue Anime Backdrop (Sharp & Vivid) + Subtle Active Poster Tint */}
+            {/* Sky-Blue Anime Backdrop + Subtle Active Poster Tint */}
             <div className="absolute inset-0 pointer-events-none overflow-hidden">
               <img
                 src={animeSkyBg}
                 alt=""
                 aria-hidden="true"
-                className="w-full h-full object-cover brightness-[1.12] saturate-[1.3] contrast-[1.05]"
+                className="w-full h-full object-cover scale-105 blur-[2px] saturate-125"
               />
               {activeItem && (
                 <div
                   ref={backdropGlowRef}
-                  className="absolute -inset-12 will-change-transform opacity-20 mix-blend-soft-light"
+                  className="absolute -inset-12 will-change-transform opacity-25 mix-blend-soft-light"
                 >
                   <img
                     key={activeItem.key}
                     src={activeItem.coverImage}
                     alt=""
                     aria-hidden="true"
-                    className="w-full h-full object-cover blur-2xl saturate-125 scale-110 transition-opacity duration-500"
+                    className="w-full h-full object-cover blur-3xl saturate-125 scale-110 transition-opacity duration-500"
                     referrerPolicy="no-referrer"
                   />
                 </div>
               )}
-              <div className="absolute inset-0 bg-gradient-to-b from-sky-950/10 via-transparent to-sky-950/24" />
+              <div className="absolute inset-0 bg-gradient-to-b from-[#3d88e2]/35 via-[#498fe6]/25 to-[#2b5ea8]/58" />
             </div>
 
             {/* Top Header & Category Filter Strip */}

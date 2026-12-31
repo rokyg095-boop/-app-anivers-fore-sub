@@ -19,8 +19,7 @@ import {
   Bell,
   Download,
   ShieldCheck,
-  User as UserIcon,
-  LogIn,
+  LogOut,
 } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
@@ -70,10 +69,7 @@ interface NavbarProps {
   activeWatchPartyCode?: string | null;
   currentUser?: CurrentUserBadge | null;
   isOwnerAdmin?: boolean;
-  isVerifiedAdmin?: boolean;
-  isAdminModeActive?: boolean;
-  onToggleAdminMode?: () => void;
-  onOpenAccount?: () => void;
+  onSignOut?: () => void;
 }
 
 const NAV_ITEMS: {
@@ -144,10 +140,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   activeWatchPartyCode,
   currentUser,
   isOwnerAdmin = false,
-  isVerifiedAdmin = false,
-  isAdminModeActive = false,
-  onToggleAdminMode,
-  onOpenAccount,
+  onSignOut,
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState<boolean>(false);
@@ -194,7 +187,7 @@ export const Navbar: React.FC<NavbarProps> = ({
       {/* Floating Sky-Blue Frosted Glass Top Bar (Matches Reference Pill Row Inside Spatial Frame) */}
       <header className="fixed top-0 inset-x-0 z-40 w-full pointer-events-none lg:pt-3.5 overflow-x-visible">
         <div className="max-w-[1380px] mx-auto px-0 lg:pr-20 lg:pl-8 pointer-events-auto">
-          <div className="flex items-center justify-between gap-2.5 lg:gap-3 px-3.5 sm:px-5 lg:px-4 h-14 lg:h-[58px] min-w-0 bg-sky-950/35 lg:bg-white/15 border-b lg:border border-white/25 lg:border-white/30 lg:rounded-full backdrop-blur-md shadow-[0_8px_24px_rgba(6,24,64,0.16)] [text-shadow:0_1px_6px_rgba(6,24,64,0.55)]">
+          <div className="flex items-center justify-between gap-2.5 lg:gap-3 px-3.5 sm:px-5 lg:px-4 h-14 lg:h-[58px] min-w-0 bg-[#569de8]/58 lg:bg-[#64a8f2]/44 border-b lg:border border-white/35 lg:border-white/45 lg:rounded-full backdrop-blur-2xl shadow-[0_10px_32px_rgba(18,52,128,0.22)]">
             {/* START (Right in RTL): Mobile Brand | Desktop Periwinkle Search Pill */}
             <div className="flex items-center gap-2 min-w-0 shrink-0">
               <button
@@ -361,14 +354,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                   </div>
                   <div className="text-right leading-tight hidden xl:block max-w-[115px]">
                     <div className="text-[11px] font-extrabold truncate">
-                      {currentUser?.name || 'تسجيل الدخول'}
+                      {currentUser?.name || 'AniVerse'}
                     </div>
                     <div className="text-[10px] text-white/80 truncate">
-                      {currentUser?.email
-                        ? isAdminModeActive
-                          ? 'وضع المشرف'
-                          : 'حسابي'
-                        : currentStyleName || 'حسابك'}
+                      {currentUser?.email ? (isOwnerAdmin ? 'مشرف' : 'عضو') : currentStyleName || 'الأنماط'}
                     </div>
                   </div>
                   <ChevronDown className="w-3.5 h-3.5 text-white/90 shrink-0" />
@@ -376,29 +365,9 @@ export const Navbar: React.FC<NavbarProps> = ({
 
                 {profileMenuOpen && (
                   <div
-                    className="absolute left-0 mt-2.5 w-60 rounded-2xl glass-modal-panel p-2 space-y-1 z-50 text-white"
+                    className="absolute left-0 mt-2.5 w-56 rounded-2xl glass-modal-panel p-2 space-y-1 z-50 text-white"
                     dir="rtl"
                   >
-                    {onOpenAccount && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setProfileMenuOpen(false);
-                          onOpenAccount();
-                        }}
-                        className="w-full px-3 py-2.5 rounded-xl bg-white/14 hover:bg-white/24 border border-white/25 text-xs font-bold flex items-center gap-2.5 cursor-pointer transition-colors text-right mb-1"
-                      >
-                        {currentUser?.email ? (
-                          <UserIcon className="w-4 h-4 shrink-0" />
-                        ) : (
-                          <LogIn className="w-4 h-4 shrink-0" />
-                        )}
-                        <span className="truncate">
-                          {currentUser?.email ? 'حسابي وإعداداتي' : 'تسجيل الدخول / إنشاء حساب'}
-                        </span>
-                      </button>
-                    )}
-
                     <button
                       type="button"
                       onClick={() => {
@@ -432,26 +401,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                       </button>
                     )}
 
-                    {isVerifiedAdmin && onToggleAdminMode && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setProfileMenuOpen(false);
-                          onToggleAdminMode();
-                        }}
-                        className="w-full px-3 py-2.5 rounded-xl hover:bg-white/18 text-xs font-semibold flex items-center justify-between gap-2 cursor-pointer transition-colors text-right"
-                      >
-                        <span className="flex items-center gap-2.5">
-                          <ShieldCheck className="w-4 h-4 shrink-0" />
-                          <span>وضع المشرف</span>
-                        </span>
-                        <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-white/20 whitespace-nowrap shrink-0">
-                          {isAdminModeActive ? 'مفعّل' : 'متوقف'}
-                        </span>
-                      </button>
-                    )}
-
-                    {onOpenImport && isOwnerAdmin && (
+                    {isOwnerAdmin && onOpenImport && (
                       <button
                         type="button"
                         onClick={() => {
@@ -477,11 +427,25 @@ export const Navbar: React.FC<NavbarProps> = ({
                       <span>الفصل الحصري</span>
                     </button>
 
-                    <div className="pt-1 border-t border-white/20">
+                    <div className="pt-1 border-t border-white/20 space-y-1">
                       <PWAInstallButton
                         variant="drawer"
                         onAfterTrigger={() => setProfileMenuOpen(false)}
                       />
+
+                      {currentUser && onSignOut && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setProfileMenuOpen(false);
+                            onSignOut();
+                          }}
+                          className="w-full px-3 py-2.5 rounded-xl hover:bg-rose-500/25 text-xs font-bold text-rose-100 flex items-center gap-2.5 cursor-pointer transition-colors text-right"
+                        >
+                          <LogOut className="w-4 h-4 shrink-0" />
+                          <span>تسجيل الخروج</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
@@ -612,8 +576,8 @@ export const Navbar: React.FC<NavbarProps> = ({
           )}
         </div>
 
-        {/* 3. الاستيراد */}
-        {onOpenImport ? (
+        {/* 3. الاستيراد (للمشرف فقط) */}
+        {isOwnerAdmin && onOpenImport ? (
           <button
             type="button"
             onClick={() => {
@@ -793,29 +757,6 @@ export const Navbar: React.FC<NavbarProps> = ({
             </div>
 
             <div className="pt-2 space-y-2 border-t border-white/20">
-              {onOpenAccount && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMobileMenuOpen(false);
-                    onOpenAccount();
-                  }}
-                  className="min-h-[44px] w-full px-4 py-2.5 rounded-2xl bg-white text-[#2e58b8] font-black text-xs flex items-center justify-between gap-2 cursor-pointer transition-colors shadow-sm"
-                >
-                  <span className="flex items-center gap-2">
-                    {currentUser?.email ? (
-                      <UserIcon className="w-4 h-4 shrink-0" />
-                    ) : (
-                      <LogIn className="w-4 h-4 shrink-0" />
-                    )}
-                    <span className="truncate">
-                      {currentUser?.email ? `حسابي (${currentUser.name})` : 'تسجيل الدخول / إنشاء حساب'}
-                    </span>
-                  </span>
-                  <ChevronLeft className="w-4 h-4 shrink-0" />
-                </button>
-              )}
-
               {onOpenFavorites && (
                 <button
                   type="button"
@@ -835,7 +776,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                 </button>
               )}
 
-              {onOpenImport && isOwnerAdmin && (
+              {isOwnerAdmin && onOpenImport && (
                 <button
                   type="button"
                   onClick={() => {

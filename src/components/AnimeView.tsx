@@ -28,7 +28,7 @@ import {
 interface AnimeViewProps {
   onSelectSeries: (series: DubSeries) => void;
   onPlayEpisode: (episode: DubEpisode, series: DubSeries) => void;
-  onOpenAdmin?: () => void;
+  onOpenAdmin: () => void;
   isOwnerAdmin?: boolean;
   onOpenCreateWork?: () => void;
 }
@@ -69,7 +69,7 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
           <p className="text-sm text-white/85">
             يمكن للمشرف إضافة أنمي جديد أو استعادة الأعمال من لوحة تحكم المشرف.
           </p>
-          {isOwnerAdmin && onOpenAdmin && (
+          {isOwnerAdmin && (
             <button
               onClick={onOpenAdmin}
               className="px-5 py-2.5 bg-white hover:bg-blue-50 text-[#2e58b8] rounded-full text-xs font-black inline-flex items-center gap-2 cursor-pointer shadow-sm"
@@ -159,7 +159,7 @@ export const AnimeView: React.FC<AnimeViewProps> = ({
             </button>
           )}
 
-          {isOwnerAdmin && onOpenAdmin && (
+          {isOwnerAdmin && (
             <button
               onClick={onOpenAdmin}
               className="px-4 py-2.5 glass-pill glass-pill-hover text-white rounded-full text-xs font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0"

@@ -246,69 +246,6 @@
         "updatedAt"
       ]
     },
-    "GlobalBackground": {
-      "title": "GlobalBackground",
-      "description": "Public global site wallpaper setting controlled exclusively by verified admins and cached on visitor devices.",
-      "type": "object",
-      "properties": {
-        "settingId": {
-          "type": "string",
-          "enum": ["siteBackground"],
-          "minLength": 1,
-          "maxLength": 64
-        },
-        "mode": {
-          "type": "string",
-          "enum": ["preset", "upload", "url"],
-          "minLength": 1,
-          "maxLength": 16
-        },
-        "presetId": {
-          "type": "string",
-          "enum": ["default", "anime-sky", "deep-navy", "aurora-azure", "twilight-blue"],
-          "minLength": 1,
-          "maxLength": 32
-        },
-        "customUrl": {
-          "type": "string",
-          "description": "Empty string for presets, direct http(s)/relative URL for url mode, or compact base64 JPEG/PNG/WebP data URI for upload mode.",
-          "minLength": 0,
-          "maxLength": 250000
-        },
-        "version": {
-          "type": "integer",
-          "description": "Monotonic version incremented whenever the admin updates the global wallpaper."
-        },
-        "isPublic": {
-          "type": "boolean",
-          "description": "Allows single-doc get read for all visitors so global wallpaper syncs consistently."
-        },
-        "updatedByUid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": [
-        "settingId",
-        "mode",
-        "presetId",
-        "customUrl",
-        "version",
-        "isPublic",
-        "updatedByUid",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
     "AdminUser": {
       "title": "AdminUser",
       "description": "Trusted administrator account record authorized to manage episode links and custom works.",
@@ -744,7 +681,7 @@
       "schema": {
         "$ref": "#/entities/SiteAccessGate"
       },
-      "description": "Stores single-doc public site configuration: accessGate (hashed invite passcode) and siteBackground (admin-controlled global wallpaper)."
+      "description": "Stores hashed invite access gate configuration."
     },
     "/admins/{userId}": {
       "schema": {

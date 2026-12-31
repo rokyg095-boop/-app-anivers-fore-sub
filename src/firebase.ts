@@ -1,14 +1,15 @@
 import { initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
+  createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
-  signInWithPopup,
-  signInWithEmailAndPassword,
-  createUserWithEmailAndPassword,
-  updateProfile,
-  sendPasswordResetEmail,
-  signOut,
   onAuthStateChanged,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
   User,
 } from 'firebase/auth';
 import {
@@ -39,7 +40,187 @@ function createFirestoreInstance(): Firestore {
 export const db = createFirestoreInstance();
 export const auth = getAuth(app);
 
+// Keep Firebase Auth session persisted locally in the browser across refreshes
+// without performing any extra Firestore reads.
+if (typeof window !== 'undefined') {
+  void setPersistence(auth, browserLocalPersistence).catch(() => {
+    // Fallback silently to default persistence if restricted by browser privacy mode
+  });
+}
+
 export const ADMIN_EMAIL = 'rokyg095@gmail.com';
+export const LOCAL_AUTH_SESSION_KEY = 'aniverse_auth_session_v1';
+
+export interface LocalAuthSessionMarker {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoURL?: string;
+  provider: 'google' | 'password' | 'other';
+  signedInAt: number;
+}
+
+export function saveLocalAuthSessionMarker(user: User | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!user) {
+      window.localStorage.removeItem(LOCAL_AUTH_SESSION_KEY);
+      return;
+    }
+    const providerId = user.providerData?.[0]?.providerId || '';
+    const provider: LocalAuthSessionMarker['provider'] =
+      providerId === 'google.com'
+        ? 'google'
+        : providerId === 'password'
+        ? 'password'
+        : 'other';
+
+    // Store strictly non-sensitive display metadata (never passwords or tokens)
+    const marker: LocalAuthSessionMarker = {
+      uid: user.uid,
+      email: user.email || '',
+      displayName: user.displayName || user.email?.split('@')[0] || 'مستخدم',
+      photoURL: user.photoURL || undefined,
+      provider,
+      signedInAt: Date.now(),
+    };
+    window.localStorage.setItem(LOCAL_AUTH_SESSION_KEY, JSON.stringify(marker));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function readLocalAuthSessionMarker(): LocalAuthSessionMarker | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(LOCAL_AUTH_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LocalAuthSessionMarker>;
+    if (!parsed || typeof parsed.uid !== 'string' || !parsed.uid.trim()) return null;
+    return {
+      uid: parsed.uid,
+      email: typeof parsed.email === 'string' ? parsed.email : '',
+      displayName:
+        typeof parsed.displayName === 'string' && parsed.displayName.trim()
+          ? parsed.displayName
+          : 'مستخدم',
+      photoURL: typeof parsed.photoURL === 'string' ? parsed.photoURL : undefined,
+      provider:
+        parsed.provider === 'google' || parsed.provider === 'password'
+          ? parsed.provider
+          : 'other',
+      signedInAt: typeof parsed.signedInAt === 'number' ? parsed.signedInAt : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export type AuthErrorKind = 'credentials' | 'network' | 'config' | 'cancelled' | 'other';
+
+export interface ClassifiedAuthError {
+  kind: AuthErrorKind;
+  messageAr: string;
+}
+
+export function classifyFirebaseAuthError(error: unknown): ClassifiedAuthError {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const msg = error instanceof Error ? error.message : String(error || '');
+  const lower = `${code} ${msg}`.toLowerCase();
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      kind: 'network',
+      messageAr: 'أنت غير متصل بالإنترنت حالياً. تحقّق من الاتصال وحاول مرة أخرى.',
+    };
+  }
+
+  if (
+    code === 'auth/network-request-failed' ||
+    code === 'auth/timeout' ||
+    /network|fetch|offline|unavailable|connection/i.test(lower)
+  ) {
+    return {
+      kind: 'network',
+      messageAr: 'مشكلة اتصال مؤقتة بالخادم. تحقّق من الإنترنت وأعد المحاولة بعد لحظات.',
+    };
+  }
+
+  if (
+    code === 'auth/invalid-credential' ||
+    code === 'auth/wrong-password' ||
+    code === 'auth/user-not-found'
+  ) {
+    return {
+      kind: 'credentials',
+      messageAr: 'بيانات الدخول غير صحيحة. تأكد من البريد الإلكتروني وكلمة المرور وحاول مرة أخرى.',
+    };
+  }
+
+  if (code === 'auth/invalid-email') {
+    return {
+      kind: 'credentials',
+      messageAr: 'صيغة البريد الإلكتروني غير صحيحة. أدخل بريداً إلكترونياً صالحاً.',
+    };
+  }
+
+  if (code === 'auth/email-already-in-use') {
+    return {
+      kind: 'credentials',
+      messageAr: 'هذا البريد الإلكتروني مسجّل مسبقاً. اختر «تسجيل الدخول» بدلاً من إنشاء حساب جديد.',
+    };
+  }
+
+  if (code === 'auth/weak-password') {
+    return {
+      kind: 'credentials',
+      messageAr: 'كلمة المرور ضعيفة. يرجى استخدام 6 أحرف أو أرقام على الأقل.',
+    };
+  }
+
+  if (code === 'auth/too-many-requests') {
+    return {
+      kind: 'network',
+      messageAr: 'تم إيقاف المحاولات مؤقتاً بسبب كثرة الطلبات. انتظر قليلاً ثم حاول مجدداً.',
+    };
+  }
+
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return {
+      kind: 'cancelled',
+      messageAr: 'تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية.',
+    };
+  }
+
+  if (code === 'auth/popup-blocked') {
+    return {
+      kind: 'config',
+      messageAr: 'قام المتصفح بحظر النافذة المنبثقة. اسمح بالنوافذ المنبثقة أو استخدم الدخول بالبريد الإلكتروني.',
+    };
+  }
+
+  if (code === 'auth/operation-not-allowed') {
+    return {
+      kind: 'config',
+      messageAr: 'طريقة تسجيل الدخول هذه غير مفعّلة بعد في إعدادات Authentication داخل لوحة Firebase.',
+    };
+  }
+
+  if (code === 'auth/unauthorized-domain') {
+    return {
+      kind: 'config',
+      messageAr: 'نطاق هذا الموقع غير مضاف ضمن النطاقات المسموحة (Authorized domains) في لوحة Firebase.',
+    };
+  }
+
+  return {
+    kind: 'other',
+    messageAr: 'تعذّر إتمام تسجيل الدخول حالياً. تأكد من بياناتك وحاول مرة أخرى.',
+  };
+}
 
 export function isFirestoreOfflineError(error: unknown): boolean {
   const code =
@@ -113,13 +294,14 @@ export function isVerifiedAdminUser(user: User | null): boolean {
   return Boolean(user.emailVerified && user.email === ADMIN_EMAIL);
 }
 
-export async function signInWithGoogleAdmin(): Promise<User> {
+export async function signInWithGoogleUser(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);
+  saveLocalAuthSessionMarker(result.user);
   return result.user;
 }
 
-export async function signOutAdmin(): Promise<void> {
-  await signOut(auth);
+export async function signInWithGoogleAdmin(): Promise<User> {
+  return signInWithGoogleUser();
 }
 
 export async function signInWithEmailAccount(
@@ -127,66 +309,42 @@ export async function signInWithEmailAccount(
   password: string
 ): Promise<User> {
   const result = await signInWithEmailAndPassword(auth, email.trim(), password);
+  saveLocalAuthSessionMarker(result.user);
   return result.user;
 }
 
-export async function signUpWithEmailAccount(
-  displayName: string,
+export async function registerWithEmailAccount(
   email: string,
-  password: string
+  password: string,
+  displayName?: string
 ): Promise<User> {
   const result = await createUserWithEmailAndPassword(auth, email.trim(), password);
-  const cleanName = displayName.trim().slice(0, 60);
+  const cleanName = (displayName || '').trim().slice(0, 60);
   if (cleanName) {
     try {
       await updateProfile(result.user, { displayName: cleanName });
     } catch {
-      // Non-fatal if profile update fails momentarily
+      // Non-fatal profile name update
     }
   }
+  saveLocalAuthSessionMarker(result.user);
   return result.user;
 }
 
-export async function sendAccountPasswordReset(email: string): Promise<void> {
-  await sendPasswordResetEmail(auth, email.trim());
+export async function signOutUser(): Promise<void> {
+  saveLocalAuthSessionMarker(null);
+  await signOut(auth);
 }
 
-export function formatFirebaseAuthError(error: unknown): string {
-  const code =
-    typeof error === 'object' && error !== null && 'code' in error
-      ? String((error as { code?: unknown }).code || '')
-      : '';
-  switch (code) {
-    case 'auth/operation-not-allowed':
-      return 'تسجيل الدخول بالبريد وكلمة المرور غير مفعّل بعد في إعدادات Firebase Console. يمكنك المتابعة فوراً بحساب Google أو تفعيل Email/Password من Authentication → Sign-in method.';
-    case 'auth/email-already-in-use':
-      return 'هذا البريد الإلكتروني مسجّل بالفعل. جرّب تسجيل الدخول بدلاً من إنشاء حساب جديد.';
-    case 'auth/invalid-email':
-      return 'صيغة البريد الإلكتروني غير صحيحة.';
-    case 'auth/weak-password':
-      return 'كلمة المرور ضعيفة جداً. استخدم 6 أحرف على الأقل.';
-    case 'auth/invalid-credential':
-    case 'auth/wrong-password':
-    case 'auth/user-not-found':
-      return 'البريد الإلكتروني أو كلمة المرور غير صحيحة.';
-    case 'auth/too-many-requests':
-      return 'تم تجاوز عدد المحاولات المسموح. يرجى الانتظار قليلاً ثم المحاولة مجدداً.';
-    case 'auth/popup-closed-by-user':
-    case 'auth/cancelled-popup-request':
-      return 'تم إغلاق نافذة تسجيل الدخول بحساب Google قبل الإكمال.';
-    case 'auth/popup-blocked':
-      return 'قام المتصفح بحظر نافذة تسجيل الدخول. اسمح بالنوافذ المنبثقة ثم حاول مجدداً.';
-    case 'auth/network-request-failed':
-      return 'تعذّر الاتصال بالشبكة. تحقق من اتصالك بالإنترنت وحاول مرة أخرى.';
-    default:
-      return 'تعذّر إتمام العملية حالياً. جرّب المتابعة بحساب Google أو أعد المحاولة.';
-  }
+export async function signOutAdmin(): Promise<void> {
+  await signOutUser();
 }
 
 export function subscribeAuthState(
   callback: (user: User | null, ready: boolean) => void
 ): () => void {
   return onAuthStateChanged(auth, (user) => {
+    saveLocalAuthSessionMarker(user);
     callback(user, true);
   });
 }

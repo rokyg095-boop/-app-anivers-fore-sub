@@ -4,6 +4,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -36,8 +37,35 @@ export interface CustomWorkRecord {
 
 const CUSTOM_WORKS_COLLECTION = 'customWorks';
 const CUSTOM_WORKS_STORAGE_KEY = 'aniverse_custom_works_v1';
+const CUSTOM_WORKS_META_KEY = 'aniverse_custom_works_meta_v1';
 export const CUSTOM_WORKS_UPDATED_EVENT = 'aniverse_custom_works_updated';
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+const CUSTOM_WORKS_QUERY_LIMIT = 120;
+const CUSTOM_WORKS_CACHE_TTL_MS = 5 * 60 * 1000;
+const CUSTOM_WORKS_TIMEOUT_MS = 6500;
+
+export type CustomWorksSyncState =
+  | 'idle'
+  | 'loading'
+  | 'ok'
+  | 'quota_exceeded'
+  | 'permission_denied'
+  | 'timeout'
+  | 'offline'
+  | 'empty_cloud'
+  | 'stale_cache'
+  | 'error';
+
+export interface CustomWorksSyncStatus {
+  state: CustomWorksSyncState;
+  errorCode?: string;
+  lastSyncedAt: number | null;
+  lastAttemptAt: number | null;
+  totalCount: number;
+  tvCount: number;
+  fromCache: boolean;
+  messageAr: string;
+}
 
 function readLocalCustomWorks(): Record<string, CustomWorkRecord> {
   if (typeof window === 'undefined') return {};
@@ -50,35 +78,222 @@ function readLocalCustomWorks(): Record<string, CustomWorkRecord> {
   }
 }
 
-const MAX_LOCAL_MIRROR_CHARS = 1_200_000;
+function readLocalMeta(): { lastSyncedAt: number | null } {
+  if (typeof window === 'undefined') return { lastSyncedAt: null };
+  try {
+    const raw = localStorage.getItem(CUSTOM_WORKS_META_KEY);
+    if (!raw) return { lastSyncedAt: null };
+    const parsed = JSON.parse(raw) as { lastSyncedAt?: unknown };
+    return {
+      lastSyncedAt:
+        typeof parsed?.lastSyncedAt === 'number' && Number.isFinite(parsed.lastSyncedAt)
+          ? parsed.lastSyncedAt
+          : null,
+    };
+  } catch {
+    return { lastSyncedAt: null };
+  }
+}
+
+function writeLocalMeta(lastSyncedAt: number | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(CUSTOM_WORKS_META_KEY, JSON.stringify({ lastSyncedAt }));
+  } catch {
+    // ignore metadata storage errors
+  }
+}
+
+const MAX_LOCAL_MIRROR_CHARS = 1_500_000;
+
+function compactRecordForMirror(rec: CustomWorkRecord): CustomWorkRecord {
+  // Dropping duplicated inline base64 banner saves up to ~400KB per work;
+  // docDataToCustomWork & buildDubSeriesFromCustomWork fall back cleanly to coverImage.
+  const isInlineBanner = rec.bannerImage?.startsWith('data:image/');
+  const isSameBanner = rec.bannerImage === rec.coverImage;
+  if (isInlineBanner || isSameBanner) {
+    return { ...rec, bannerImage: '' };
+  }
+  return rec;
+}
 
 function writeLocalCustomWorks(data: Record<string, CustomWorkRecord>): void {
   if (typeof window === 'undefined') return;
-  try {
-    const serialized = JSON.stringify(data);
-    if (serialized.length > MAX_LOCAL_MIRROR_CHARS) {
-      // Avoid starving browser localStorage quota (needed for watch history, styles, favorites).
-      // Full dataset stays live in memory and synced from Firestore.
-      localStorage.removeItem(CUSTOM_WORKS_STORAGE_KEY);
-      return;
-    }
+  const tryStore = (payload: Record<string, CustomWorkRecord>): boolean => {
+    const serialized = JSON.stringify(payload);
+    if (serialized.length > MAX_LOCAL_MIRROR_CHARS) return false;
     localStorage.setItem(CUSTOM_WORKS_STORAGE_KEY, serialized);
+    return true;
+  };
+
+  try {
+    if (tryStore(data)) return;
+
+    // Pass 1: compact duplicate/inline banner images instead of wiping the whole cache.
+    const compacted: Record<string, CustomWorkRecord> = {};
+    for (const [key, rec] of Object.entries(data)) {
+      compacted[key] = compactRecordForMirror(rec);
+    }
+    if (tryStore(compacted)) return;
+
+    // Pass 2: preserve the newest works that fit within storage budget (prioritize TV + recent).
+    const sortedEntries = Object.entries(compacted).sort(([, a], [, b]) => {
+      if (a.category === 'tv' && b.category !== 'tv') return -1;
+      if (b.category === 'tv' && a.category !== 'tv') return 1;
+      return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+    });
+
+    const partial: Record<string, CustomWorkRecord> = {};
+    let approxLen = 2;
+    for (const [key, rec] of sortedEntries) {
+      const entryLen = JSON.stringify({ [key]: rec }).length;
+      if (approxLen + entryLen > MAX_LOCAL_MIRROR_CHARS) continue;
+      partial[key] = rec;
+      approxLen += entryLen;
+    }
+
+    if (Object.keys(partial).length > 0) {
+      localStorage.setItem(CUSTOM_WORKS_STORAGE_KEY, JSON.stringify(partial));
+    }
   } catch (e) {
     const isQuota =
       e instanceof DOMException &&
       (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED');
-    try {
-      localStorage.removeItem(CUSTOM_WORKS_STORAGE_KEY);
-    } catch {
-      // ignore storage cleanup errors
+    if (isQuota) {
+      // Keep TV series + minimal metadata rather than removing the cache entirely.
+      try {
+        const tvOnly: Record<string, CustomWorkRecord> = {};
+        for (const [key, rec] of Object.entries(data)) {
+          if (rec.category === 'tv') {
+            tvOnly[key] = compactRecordForMirror(rec);
+          }
+        }
+        if (Object.keys(tvOnly).length > 0) {
+          localStorage.setItem(CUSTOM_WORKS_STORAGE_KEY, JSON.stringify(tvOnly));
+        }
+      } catch {
+        // leave existing localStorage intact if browser storage is completely full
+      }
+      return;
     }
-    if (!isQuota) {
-      console.warn('Could not cache custom works locally (cloud sync remains active):', e);
-    }
+    console.warn('Could not cache custom works locally (cloud sync remains active):', e);
   }
 }
 
 let inMemoryCustomWorks: Record<string, CustomWorkRecord> = readLocalCustomWorks();
+let lastSyncedAtMs: number | null = readLocalMeta().lastSyncedAt;
+let inFlightSyncPromise: Promise<Record<string, CustomWorkRecord>> | null = null;
+
+function countTvRecords(records: Record<string, CustomWorkRecord>): number {
+  let count = 0;
+  for (const rec of Object.values(records)) {
+    if (rec.category === 'tv') count += 1;
+  }
+  return count;
+}
+
+let syncStatus: CustomWorksSyncStatus = {
+  state: Object.keys(inMemoryCustomWorks).length > 0 ? 'stale_cache' : 'idle',
+  lastSyncedAt: lastSyncedAtMs,
+  lastAttemptAt: null,
+  totalCount: Object.keys(inMemoryCustomWorks).length,
+  tvCount: countTvRecords(inMemoryCustomWorks),
+  fromCache: Object.keys(inMemoryCustomWorks).length > 0,
+  messageAr:
+    Object.keys(inMemoryCustomWorks).length > 0
+      ? 'يتم عرض النسخة المحفوظة محلياً لحين اكتمال التحديث.'
+      : '',
+};
+
+function updateSyncStatus(next: Partial<CustomWorksSyncStatus>): void {
+  syncStatus = {
+    ...syncStatus,
+    ...next,
+    totalCount: Object.keys(inMemoryCustomWorks).length,
+    tvCount: countTvRecords(inMemoryCustomWorks),
+  };
+}
+
+export function getCustomWorksSyncStatus(): CustomWorksSyncStatus {
+  return { ...syncStatus };
+}
+
+function classifyCloudSyncError(error: unknown): {
+  state: CustomWorksSyncState;
+  errorCode: string;
+  messageAr: string;
+} {
+  const errObj = error as { code?: unknown; message?: unknown } | null;
+  const code = String(errObj?.code || '');
+  const message = String(errObj?.message || '');
+  const combined = `${code} ${message}`.toLowerCase();
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      state: 'offline',
+      errorCode: 'offline',
+      messageAr: 'أنت غير متصل بالإنترنت حالياً — تعذّر جلب المسلسلات من قاعدة البيانات.',
+    };
+  }
+  if (combined.includes('resource-exhausted') || combined.includes('quota')) {
+    return {
+      state: 'quota_exceeded',
+      errorCode: code || 'resource-exhausted',
+      messageAr:
+        'تم بلوغ حد القراءة اليومي لقاعدة البيانات مؤقتاً (يُعاد الضبط تلقائياً عند منتصف الليل بتوقيت المحيط الهادئ).',
+    };
+  }
+  if (combined.includes('permission-denied') || combined.includes('insufficient')) {
+    return {
+      state: 'permission_denied',
+      errorCode: code || 'permission-denied',
+      messageAr: 'تعذّر قراءة قائمة المسلسلات بسبب صلاحيات القواعد في النسخة المنشورة.',
+    };
+  }
+  if (combined.includes('sync_timeout') || combined.includes('timeout')) {
+    return {
+      state: 'timeout',
+      errorCode: 'timeout',
+      messageAr: 'استغرق الاتصال بقاعدة البيانات وقتاً أطول من المعتاد — يمكنك إعادة المحاولة.',
+    };
+  }
+  if (combined.includes('unavailable') || combined.includes('network') || combined.includes('offline')) {
+    return {
+      state: 'offline',
+      errorCode: code || 'unavailable',
+      messageAr: 'تعذّر الوصول إلى قاعدة البيانات حالياً بسبب مشكلة في الاتصال.',
+    };
+  }
+  return {
+    state: 'error',
+    errorCode: code || 'unknown',
+    messageAr: 'حدث خطأ مؤقت أثناء جلب المسلسلات من قاعدة البيانات.',
+  };
+}
+
+function withSyncTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error('SYNC_TIMEOUT'));
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function emitCustomWorksUpdated(): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent(CUSTOM_WORKS_UPDATED_EVENT));
+  window.dispatchEvent(new CustomEvent(SOURCES_UPDATED_EVENT));
+}
 
 export function generateWorkId(category: CustomWorkCategory, title: string): string {
   const slug = title
@@ -315,28 +530,133 @@ export function buildDubSeriesFromCustomWork(work: CustomWorkRecord): DubSeries 
   };
 }
 
-export async function syncCustomWorksFromCloud(): Promise<Record<string, CustomWorkRecord>> {
+export interface SyncCustomWorksOptions {
+  forceRefresh?: boolean;
+}
+
+export async function syncCustomWorksFromCloud(
+  options: SyncCustomWorksOptions = {}
+): Promise<Record<string, CustomWorkRecord>> {
   if (typeof window === 'undefined') return inMemoryCustomWorks;
-  const q = query(collection(db, CUSTOM_WORKS_COLLECTION), where('isPublic', '==', true));
-  try {
-    const snap = await getDocs(q);
-    const cloudWorks: Record<string, CustomWorkRecord> = {};
-    snap.forEach((docSnap) => {
-      cloudWorks[docSnap.id] = docDataToCustomWork(docSnap.id, docSnap.data());
+  const forceRefresh = Boolean(options.forceRefresh);
+  const now = Date.now();
+  const hasCachedData = Object.keys(inMemoryCustomWorks).length > 0;
+
+  if (
+    !forceRefresh &&
+    hasCachedData &&
+    lastSyncedAtMs !== null &&
+    now - lastSyncedAtMs < CUSTOM_WORKS_CACHE_TTL_MS
+  ) {
+    updateSyncStatus({
+      state: 'ok',
+      errorCode: undefined,
+      fromCache: true,
+      messageAr: '',
     });
-    inMemoryCustomWorks = cloudWorks;
-    writeLocalCustomWorks(cloudWorks);
-    window.dispatchEvent(new CustomEvent(CUSTOM_WORKS_UPDATED_EVENT));
-    window.dispatchEvent(new CustomEvent(SOURCES_UPDATED_EVENT));
-    return inMemoryCustomWorks;
-  } catch (error) {
-    console.warn('Custom works cloud sync skipped or failed:', error);
     return inMemoryCustomWorks;
   }
+
+  if (inFlightSyncPromise && !forceRefresh) {
+    return inFlightSyncPromise;
+  }
+
+  updateSyncStatus({
+    state: 'loading',
+    lastAttemptAt: now,
+    errorCode: undefined,
+    messageAr: 'جاري تحديث قائمة المسلسلات والأعمال...',
+  });
+  emitCustomWorksUpdated();
+
+  const q = query(
+    collection(db, CUSTOM_WORKS_COLLECTION),
+    where('isPublic', '==', true),
+    limit(CUSTOM_WORKS_QUERY_LIMIT)
+  );
+
+  const run = (async () => {
+    try {
+      const snap = await withSyncTimeout(getDocs(q), CUSTOM_WORKS_TIMEOUT_MS);
+      const cloudWorks: Record<string, CustomWorkRecord> = {};
+      snap.forEach((docSnap) => {
+        cloudWorks[docSnap.id] = docDataToCustomWork(docSnap.id, docSnap.data());
+      });
+
+      const cloudCount = Object.keys(cloudWorks).length;
+      const isAdmin = isVerifiedAdminUser(auth.currentUser);
+
+      // Never wipe non-empty local/memory cache when a visitor receives an unexpected empty snapshot.
+      if (cloudCount === 0 && hasCachedData && !isAdmin) {
+        updateSyncStatus({
+          state: 'stale_cache',
+          errorCode: 'empty_cloud_snapshot',
+          fromCache: true,
+          messageAr:
+            'تم عرض النسخة المحفوظة محلياً لأن الخادم أعاد قائمة فارغة مؤقتاً.',
+        });
+        emitCustomWorksUpdated();
+        return inMemoryCustomWorks;
+      }
+
+      inMemoryCustomWorks = cloudWorks;
+      lastSyncedAtMs = Date.now();
+      writeLocalCustomWorks(cloudWorks);
+      writeLocalMeta(lastSyncedAtMs);
+
+      const tvCount = countTvRecords(cloudWorks);
+      if (cloudCount === 0 || tvCount === 0) {
+        updateSyncStatus({
+          state: 'empty_cloud',
+          errorCode: undefined,
+          lastSyncedAt: lastSyncedAtMs,
+          fromCache: false,
+          messageAr:
+            cloudCount === 0
+              ? 'لا توجد أعمال منشورة في قاعدة البيانات حالياً — قد تكون المسلسلات محفوظة محلياً في المعاينة أو لم يُنشر آخر تحديث بعد.'
+              : 'تم الاتصال بقاعدة البيانات بنجاح، لكن لا توجد مسلسلات محفوظة ضمن تصنيف المسلسلات (tv).',
+        });
+      } else {
+        updateSyncStatus({
+          state: 'ok',
+          errorCode: undefined,
+          lastSyncedAt: lastSyncedAtMs,
+          fromCache: false,
+          messageAr: '',
+        });
+      }
+
+      emitCustomWorksUpdated();
+      return inMemoryCustomWorks;
+    } catch (error) {
+      const classified = classifyCloudSyncError(error);
+      console.warn('Custom works cloud sync skipped or failed:', error);
+      updateSyncStatus({
+        state: classified.state,
+        errorCode: classified.errorCode,
+        fromCache: Object.keys(inMemoryCustomWorks).length > 0,
+        messageAr:
+          Object.keys(inMemoryCustomWorks).length > 0
+            ? `${classified.messageAr} تم الاحتفاظ بالنسخة المحفوظة محلياً.`
+            : classified.messageAr,
+      });
+      emitCustomWorksUpdated();
+      return inMemoryCustomWorks;
+    } finally {
+      inFlightSyncPromise = null;
+    }
+  })();
+
+  inFlightSyncPromise = run;
+  return run;
 }
 
 export function attachCustomWorksRealtimeListener(): () => void {
-  const q = query(collection(db, CUSTOM_WORKS_COLLECTION), where('isPublic', '==', true));
+  const q = query(
+    collection(db, CUSTOM_WORKS_COLLECTION),
+    where('isPublic', '==', true),
+    limit(CUSTOM_WORKS_QUERY_LIMIT)
+  );
   return onSnapshot(
     q,
     (snap) => {
@@ -344,13 +664,58 @@ export function attachCustomWorksRealtimeListener(): () => void {
       snap.forEach((docSnap) => {
         cloudWorks[docSnap.id] = docDataToCustomWork(docSnap.id, docSnap.data());
       });
+
+      const cloudCount = Object.keys(cloudWorks).length;
+      const hadCache = Object.keys(inMemoryCustomWorks).length > 0;
+      const isAdmin = isVerifiedAdminUser(auth.currentUser);
+
+      // Protect visitors from transient empty snapshots wiping cached works.
+      if (cloudCount === 0 && hadCache && !isAdmin) {
+        updateSyncStatus({
+          state: 'stale_cache',
+          errorCode: 'empty_cloud_snapshot',
+          fromCache: true,
+          messageAr:
+            'تم الاحتفاظ بالنسخة المحفوظة محلياً لأن التحديث الفوري أعاد قائمة فارغة.',
+        });
+        emitCustomWorksUpdated();
+        return;
+      }
+
       inMemoryCustomWorks = cloudWorks;
+      lastSyncedAtMs = Date.now();
       writeLocalCustomWorks(cloudWorks);
-      window.dispatchEvent(new CustomEvent(CUSTOM_WORKS_UPDATED_EVENT));
-      window.dispatchEvent(new CustomEvent(SOURCES_UPDATED_EVENT));
+      writeLocalMeta(lastSyncedAtMs);
+
+      const tvCount = countTvRecords(cloudWorks);
+      updateSyncStatus({
+        state: cloudCount === 0 || tvCount === 0 ? 'empty_cloud' : 'ok',
+        errorCode: undefined,
+        lastSyncedAt: lastSyncedAtMs,
+        fromCache: false,
+        messageAr:
+          cloudCount === 0
+            ? 'لا توجد أعمال منشورة في قاعدة البيانات حالياً.'
+            : tvCount === 0
+            ? 'لا توجد مسلسلات منشورة ضمن تصنيف المسلسلات (tv) حالياً.'
+            : '',
+      });
+
+      emitCustomWorksUpdated();
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, CUSTOM_WORKS_COLLECTION);
+      const classified = classifyCloudSyncError(error);
+      console.warn('Custom works realtime listener warning:', error);
+      updateSyncStatus({
+        state: classified.state,
+        errorCode: classified.errorCode,
+        fromCache: Object.keys(inMemoryCustomWorks).length > 0,
+        messageAr:
+          Object.keys(inMemoryCustomWorks).length > 0
+            ? `${classified.messageAr} تم الاحتفاظ بالنسخة المحفوظة محلياً.`
+            : classified.messageAr,
+      });
+      emitCustomWorksUpdated();
     }
   );
 }
