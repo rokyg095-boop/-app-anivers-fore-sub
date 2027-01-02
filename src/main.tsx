@@ -3,6 +3,12 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
+import {
+  installNativeApiFetchInterceptor,
+  isCapacitorNativePlatform,
+} from './utils/apiBase.ts';
+
+installNativeApiFetchInterceptor();
 
 if (import.meta.env.DEV) {
   if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
@@ -25,7 +31,7 @@ if (import.meta.env.DEV) {
       })
       .catch(() => {});
   }
-} else {
+} else if (!isCapacitorNativePlatform()) {
   registerSW({
     immediate: true,
     onRegisteredSW(_swUrl, registration) {
