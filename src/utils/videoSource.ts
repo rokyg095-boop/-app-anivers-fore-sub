@@ -3,16 +3,22 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
+  DocumentSnapshot,
   getDoc,
   getDocs,
   getDocsFromServer,
+  limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   auth,
@@ -40,6 +46,21 @@ export interface BackupDriveLink {
 
 const EPISODE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
 const EPISODE_SOURCES_COLLECTION = 'episodeSources';
+const EPISODE_SOURCES_QUERY_LIMIT = 200;
+const EPISODE_SOURCES_CACHE_TTL_MS = 10 * 60 * 1000;
+let episodeSourcesLastCloudSyncAt: number | null = null;
+let inFlightSourcesCloudFetch: Promise<Record<string, CustomEpisodeConfig>> | null = null;
+
+async function getAdminAuthHeaders(): Promise<Record<string, string>> {
+  const user = auth.currentUser;
+  if (!user || !isVerifiedAdminUser(user)) return {};
+  try {
+    const idToken = await user.getIdToken();
+    return idToken ? { Authorization: `Bearer ${idToken}` } : {};
+  } catch {
+    return {};
+  }
+}
 
 /**
  * Extracts a Google Drive File ID from various link formats:
@@ -379,27 +400,89 @@ function docDataToCustomConfig(data: Record<string, unknown>): CustomEpisodeConf
 }
 
 /**
- * Fetch all public episode links from Firestore (available to every visitor).
+ * Fetch a deterministic paginated slice of public episode links from Firestore.
  */
-export async function fetchEpisodeSourcesFromCloud(): Promise<Record<string, CustomEpisodeConfig>> {
-  const q = query(collection(db, EPISODE_SOURCES_COLLECTION), where('isPublic', '==', true));
-  try {
-    const snap = await getDocs(q);
-    const cloudSources: Record<string, CustomEpisodeConfig> = {};
-    snap.forEach((docSnap) => {
-      cloudSources[docSnap.id] = docDataToCustomConfig(docSnap.data());
-    });
-    return cloudSources;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, EPISODE_SOURCES_COLLECTION);
-  }
+export async function fetchEpisodeSourcesPage(options?: {
+  pageSize?: number;
+  cursor?: DocumentSnapshot | null;
+}): Promise<{
+  items: Record<string, CustomEpisodeConfig>;
+  lastDoc: DocumentSnapshot | null;
+  hasMore: boolean;
+}> {
+  const pageSize = Math.min(200, Math.max(10, options?.pageSize || 100));
+  const constraints = [
+    where('isPublic', '==', true),
+    orderBy(documentId()),
+    ...(options?.cursor ? [startAfter(options.cursor)] : []),
+    limit(pageSize),
+  ];
+  const q = query(collection(db, EPISODE_SOURCES_COLLECTION), ...constraints);
+  const snap = await getDocs(q);
+  const items: Record<string, CustomEpisodeConfig> = {};
+  snap.forEach((docSnap) => {
+    items[docSnap.id] = docDataToCustomConfig(docSnap.data());
+  });
+  const lastDoc = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+  return {
+    items,
+    lastDoc,
+    hasMore: snap.docs.length === pageSize,
+  };
 }
 
 /**
- * Subscribe to real-time updates from Firestore (attached only when user is authenticated).
+ * Fetch bounded public episode links from Firestore with TTL caching and in-flight deduplication.
+ */
+export async function fetchEpisodeSourcesFromCloud(options?: {
+  forceRefresh?: boolean;
+}): Promise<Record<string, CustomEpisodeConfig>> {
+  if (
+    !options?.forceRefresh &&
+    episodeSourcesLastCloudSyncAt !== null &&
+    Date.now() - episodeSourcesLastCloudSyncAt < EPISODE_SOURCES_CACHE_TTL_MS &&
+    Object.keys(inMemorySources).length > 0
+  ) {
+    return inMemorySources;
+  }
+  if (inFlightSourcesCloudFetch && !options?.forceRefresh) {
+    return inFlightSourcesCloudFetch;
+  }
+
+  const q = query(
+    collection(db, EPISODE_SOURCES_COLLECTION),
+    where('isPublic', '==', true),
+    limit(EPISODE_SOURCES_QUERY_LIMIT)
+  );
+  const run = (async () => {
+    try {
+      const snap = await getDocs(q);
+      const cloudSources: Record<string, CustomEpisodeConfig> = {};
+      snap.forEach((docSnap) => {
+        cloudSources[docSnap.id] = docDataToCustomConfig(docSnap.data());
+      });
+      episodeSourcesLastCloudSyncAt = Date.now();
+      return cloudSources;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, EPISODE_SOURCES_COLLECTION);
+    } finally {
+      inFlightSourcesCloudFetch = null;
+    }
+  })();
+
+  inFlightSourcesCloudFetch = run;
+  return run;
+}
+
+/**
+ * Subscribe to real-time updates from Firestore (bounded by limit; attached only when user is authenticated).
  */
 export function attachRealtimeCloudListener(): () => void {
-  const q = query(collection(db, EPISODE_SOURCES_COLLECTION), where('isPublic', '==', true));
+  const q = query(
+    collection(db, EPISODE_SOURCES_COLLECTION),
+    where('isPublic', '==', true),
+    limit(EPISODE_SOURCES_QUERY_LIMIT)
+  );
   return onSnapshot(
     q,
     (snap) => {
@@ -413,6 +496,7 @@ export function attachRealtimeCloudListener(): () => void {
         ...inMemorySources,
         ...cloudSources,
       };
+      episodeSourcesLastCloudSyncAt = Date.now();
       writeLocalStorageSources(inMemorySources);
       window.dispatchEvent(new CustomEvent(SOURCES_UPDATED_EVENT, { detail: { cloudSynced: true } }));
     },
@@ -471,17 +555,20 @@ export async function syncEpisodeSourcesFromServer(
     ...cloudSources,
   };
 
-  if (Object.keys(localOnlyEntries).length > 0) {
+  if (Object.keys(localOnlyEntries).length > 0 && isVerifiedAdminUser(auth.currentUser)) {
     try {
-      const pushRes = await fetch('/api/episode-sources/bulk/import', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mode: 'merge', sources: localOnlyEntries }),
-      });
-      if (pushRes.ok) {
-        const pushData = await pushRes.json();
-        if (pushData?.sources) {
-          merged = { ...pushData.sources, ...cloudSources };
+      const authHeaders = await getAdminAuthHeaders();
+      if (authHeaders.Authorization) {
+        const pushRes = await fetch('/api/episode-sources/bulk/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
+          body: JSON.stringify({ mode: 'merge', sources: localOnlyEntries }),
+        });
+        if (pushRes.ok) {
+          const pushData = await pushRes.json();
+          if (pushData?.sources) {
+            merged = { ...pushData.sources, ...cloudSources };
+          }
         }
       }
     } catch {
@@ -513,7 +600,8 @@ export function getCustomEpisodeSource(episodeId: string): CustomEpisodeConfig |
 
 async function upsertEpisodeSourceInCloud(
   episodeId: string,
-  entry: CustomEpisodeConfig
+  entry: CustomEpisodeConfig,
+  knownExists?: boolean
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || !isVerifiedAdminUser(user)) {
@@ -527,12 +615,14 @@ async function upsertEpisodeSourceInCloud(
   const docPath = `${EPISODE_SOURCES_COLLECTION}/${episodeId}`;
   const docRef = doc(db, EPISODE_SOURCES_COLLECTION, episodeId);
 
-  let existsOnCloud = false;
-  try {
-    const existingSnap = await getDoc(docRef);
-    existsOnCloud = existingSnap.exists();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.GET, docPath);
+  let existsOnCloud = Boolean(knownExists);
+  if (typeof knownExists !== 'boolean') {
+    try {
+      const existingSnap = await getDoc(docRef);
+      existsOnCloud = existingSnap.exists();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, docPath);
+    }
   }
 
   if (existsOnCloud) {
@@ -592,7 +682,11 @@ export async function syncAllLocalSourcesToCloud(options?: {
   }
 
   const allLocal = getAllCustomEpisodeSources();
-  const q = query(collection(db, EPISODE_SOURCES_COLLECTION), where('isPublic', '==', true));
+  const q = query(
+    collection(db, EPISODE_SOURCES_COLLECTION),
+    where('isPublic', '==', true),
+    limit(EPISODE_SOURCES_QUERY_LIMIT)
+  );
 
   const cloudExisting: Record<string, CustomEpisodeConfig> = {};
   try {
@@ -612,7 +706,7 @@ export async function syncAllLocalSourcesToCloud(options?: {
   for (const [epId, cfg] of Object.entries(allLocal)) {
     if (!cloudExisting[epId] && EPISODE_ID_PATTERN.test(epId)) {
       try {
-        await upsertEpisodeSourceInCloud(epId, cfg);
+        await upsertEpisodeSourceInCloud(epId, cfg, false);
         syncedCount += 1;
       } catch (err) {
         if (options?.silentOffline && isFirestoreOfflineError(err)) {
@@ -650,9 +744,10 @@ export async function saveCustomEpisodeSource(
 
   let savedToServer = false;
   try {
+    const authHeaders = await getAdminAuthHeaders();
     const res = await fetch(`/api/episode-sources/${encodeURIComponent(episodeId)}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify(sanitized),
     });
     if (res.ok) {
@@ -723,9 +818,10 @@ export async function saveCustomEpisodeSourcesBatch(
 
   let savedToServer = false;
   try {
+    const authHeaders = await getAdminAuthHeaders();
     const res = await fetch('/api/episode-sources/bulk/import', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
       body: JSON.stringify({ mode: 'merge', sources: sanitizedMap }),
     });
     if (res.ok) {
@@ -749,24 +845,84 @@ export async function saveCustomEpisodeSourcesBatch(
     };
   }
 
+  const user = auth.currentUser;
   let cloudSavedCount = 0;
   let cloudFailedCount = 0;
   let firstCloudError: string | undefined;
 
-  const CHUNK_SIZE = 8;
-  for (let i = 0; i < validItems.length; i += CHUNK_SIZE) {
-    const chunk = validItems.slice(i, i + CHUNK_SIZE);
-    const settled = await Promise.allSettled(
-      chunk.map((entry) => upsertEpisodeSourceInCloud(entry.episodeId, entry.config))
+  // Read existing IDs once (single bounded query) and commit in batches to cut Firestore reads & writes.
+  const existingIds = new Set<string>();
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, EPISODE_SOURCES_COLLECTION),
+        where('isPublic', '==', true),
+        limit(EPISODE_SOURCES_QUERY_LIMIT)
+      )
     );
-    for (const outcome of settled) {
-      if (outcome.status === 'fulfilled') {
-        cloudSavedCount += 1;
-      } else {
-        cloudFailedCount += 1;
-        if (!firstCloudError) {
-          firstCloudError =
-            outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+    snap.forEach((docSnap) => existingIds.add(docSnap.id));
+  } catch {
+    // Proceed with per-item merge fallback below if listing fails
+  }
+
+  const BATCH_SIZE = 200;
+  for (let i = 0; i < validItems.length; i += BATCH_SIZE) {
+    const chunk = validItems.slice(i, i + BATCH_SIZE);
+    try {
+      const batch = writeBatch(db);
+      for (const entry of chunk) {
+        const docRef = doc(db, EPISODE_SOURCES_COLLECTION, entry.episodeId);
+        const s = entry.config;
+        if (existingIds.has(entry.episodeId)) {
+          batch.update(docRef, {
+            driveLink: s.driveLink || '',
+            videoUrl: s.videoUrl || s.driveLink || '',
+            accountLabel: s.accountLabel || '',
+            backupDriveLinks: s.backupDriveLinks || [],
+            subtitles: s.subtitles || [],
+            infoHash: s.infoHash || '',
+            fileIndex: s.fileIndex ?? null,
+            updatedByUid: user.uid,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.set(docRef, {
+            episodeId: entry.episodeId,
+            driveLink: s.driveLink || '',
+            videoUrl: s.videoUrl || s.driveLink || '',
+            accountLabel: s.accountLabel || '',
+            backupDriveLinks: s.backupDriveLinks || [],
+            subtitles: s.subtitles || [],
+            infoHash: s.infoHash || '',
+            fileIndex: s.fileIndex ?? null,
+            isPublic: true,
+            updatedByUid: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+      cloudSavedCount += chunk.length;
+    } catch (batchErr) {
+      if (!firstCloudError) {
+        firstCloudError = batchErr instanceof Error ? batchErr.message : String(batchErr);
+      }
+      // Fallback per item with knownExists hint so partial failures report accurately
+      const settled = await Promise.allSettled(
+        chunk.map((entry) =>
+          upsertEpisodeSourceInCloud(entry.episodeId, entry.config, existingIds.has(entry.episodeId))
+        )
+      );
+      for (const outcome of settled) {
+        if (outcome.status === 'fulfilled') {
+          cloudSavedCount += 1;
+        } else {
+          cloudFailedCount += 1;
+          if (!firstCloudError) {
+            firstCloudError =
+              outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
+          }
         }
       }
     }
@@ -774,6 +930,7 @@ export async function saveCustomEpisodeSourcesBatch(
   }
 
   if (cloudSavedCount > 0) {
+    episodeSourcesLastCloudSyncAt = Date.now();
     window.dispatchEvent(new CustomEvent(SOURCES_UPDATED_EVENT, { detail: { cloudSynced: true } }));
   }
 
@@ -795,8 +952,10 @@ export async function removeCustomEpisodeSource(episodeId: string): Promise<bool
 
   let serverOk = false;
   try {
+    const authHeaders = await getAdminAuthHeaders();
     const res = await fetch(`/api/episode-sources/${encodeURIComponent(episodeId)}`, {
       method: 'DELETE',
+      headers: authHeaders.Authorization ? authHeaders : undefined,
     });
     serverOk = res.ok;
   } catch (e) {
@@ -855,9 +1014,10 @@ export async function importCustomSourcesBackup(
       window.dispatchEvent(new CustomEvent(SOURCES_UPDATED_EVENT, { detail: { imported: true } }));
 
       try {
+        const authHeaders = await getAdminAuthHeaders();
         const res = await fetch('/api/episode-sources/bulk/import', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({ mode, sources: parsed }),
         });
         if (res.ok) {

@@ -36,7 +36,26 @@ import { OfflineIndicator } from './components/OfflineIndicator.tsx';
 import { BrowseShowcaseSection } from './components/BrowseShowcaseSection.tsx';
 import { PWAInstallButton } from './components/PWAInstallButton.tsx';
 import { IdleScreensaverModal } from './components/IdleScreensaverModal.tsx';
-import { useSiteStyle } from './utils/siteStyle.ts';
+import { TopTenRow } from './components/TopTenRow.tsx';
+import { SingleRowCarousel } from './components/SingleRowCarousel.tsx';
+import { FreeForeverBanner } from './components/FreeForeverBanner.tsx';
+import {
+  ENTERTAINMENT_PROVIDERS,
+  ProvidersRow,
+  ProviderWorksSnapshot,
+} from './components/ProvidersRow.tsx';
+import { useProviderWallpapers } from './utils/providerWallpapers.ts';
+import {
+  useSiteStyle,
+  useEdgeGlassIntensity,
+  useSeriesWithTrailersOnly,
+} from './utils/siteStyle.ts';
+import {
+  fetchTmdbTrailersBatch,
+  readCachedTrailersMap,
+  TmdbBatchTrailerEntry,
+} from './utils/tmdbMetadata.ts';
+import { dedupeWorks } from './utils/dedupeWorks.ts';
 import {
   resolveSiteBackgroundImageUrl,
   useSiteBackground,
@@ -68,12 +87,17 @@ import {
   isAccessUnlockedLocally,
 } from './utils/accessGate.ts';
 import {
+  ADMIN_EMAILS_CHANGED_EVENT,
+  auth,
+  hasPendingGoogleRedirect,
   isVerifiedAdminUser,
   readLocalAuthSessionMarker,
   resolveGoogleRedirectResult,
   signOutUser,
   subscribeAuthState,
+  verifyServerAdminSession,
 } from './firebase.ts';
+import { syncGlobalWallpapers } from './utils/globalWallpapers.ts';
 import { WatchPartyJoinModal } from './components/WatchPartyJoinModal.tsx';
 import {
   createWatchPartyRoom,
@@ -154,13 +178,37 @@ function convertTmdbTrendingToDubSeries(item: any): DubSeries {
 export default function App() {
   const [currentTab, setCurrentTab] = useState<NavTabType>('home');
   const [activeHomeFilter, setActiveHomeFilter] = useState<HomeFilterId>('all');
+  const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
+  const [providerHeroState, setProviderHeroState] = useState<ProviderWorksSnapshot>({
+    providerId: null,
+    loading: false,
+    works: [],
+  });
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedGenre, setSelectedGenre] = useState<string>('all');
   const [isSearchModalOpen, setIsSearchModalOpen] = useState<boolean>(false);
   const [isStyleModalOpen, setIsStyleModalOpen] = useState<boolean>(false);
+  const [styleModalInitialTab, setStyleModalInitialTab] = useState<
+    'styles' | 'background' | 'auth-background' | 'providers'
+  >('styles');
+  const [styleModalFocusProviderId, setStyleModalFocusProviderId] = useState<string | null>(null);
+  const { resolveSlotUrl: resolveProviderWallpaperUrl } = useProviderWallpapers();
+  const [brokenProviderBgUrl, setBrokenProviderBgUrl] = useState<string | null>(null);
   const [siteStyleId, setSiteStyleId, siteStyleMeta] = useSiteStyle();
+  const [edgeGlassIntensity] = useEdgeGlassIntensity();
+  const [seriesWithTrailersOnly, setSeriesWithTrailersOnly] = useSeriesWithTrailersOnly();
   const [siteBgConfig, , , activeBgPreset] = useSiteBackground();
   useGlobalWallpaperBrightness();
+  const isAppleTvMode = siteStyleId === 'apple-tv-glass';
+
+  React.useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.dataset.siteStyle = siteStyleId;
+    document.documentElement.style.setProperty(
+      '--aniverse-edge-glass-opacity',
+      String(Math.min(1, Math.max(0, edgeGlassIntensity / 100)))
+    );
+  }, [siteStyleId, edgeGlassIntensity]);
   const [isAdminOpen, setIsAdminOpen] = useState<boolean>(false);
   const [isOwnerAdmin, setIsOwnerAdmin] = useState<boolean>(false);
   const [hasLocalSession, setHasLocalSession] = useState<boolean>(() =>
@@ -175,7 +223,9 @@ export default function App() {
       photoURL: marker.photoURL,
     };
   });
-  const [authReadyUser, setAuthReadyUser] = useState<boolean>(false);
+  const [authReadyUser, setAuthReadyUser] = useState<boolean>(() => Boolean(auth.currentUser));
+  const [authStateSettled, setAuthStateSettled] = useState<boolean>(false);
+  const [redirectResultSettled, setRedirectResultSettled] = useState<boolean>(false);
   const [gateConfig, setGateConfig] = useState<AccessGateConfig>(() =>
     getDefaultAccessGateConfig()
   );
@@ -240,43 +290,134 @@ export default function App() {
   const [, setSourcesTick] = useState<number>(0);
 
   // Primary gate is Email/Password or Google sign-in persisted locally.
-  // Invite passcode is disabled/backup-only and never blocks regular signed-in users.
-  const canAccessSite = authReadyUser || hasLocalSession || isUnlockedLocally || isOwnerAdmin;
+  // Never bounce a user with an active auth.currentUser back to the login screen due to Firestore errors.
+  const canAccessSite =
+    authReadyUser ||
+    Boolean(auth.currentUser) ||
+    hasLocalSession ||
+    isUnlockedLocally ||
+    isOwnerAdmin;
 
   // Initialize Auth & local default access gate configuration (zero extra Firestore reads)
   React.useEffect(() => {
     let active = true;
+    let resolvedAuthOnce = false;
+    let resolvedAuthReadyOnce = false;
+    let resolvedRedirectOnce = false;
+    let seenSignedInUser = Boolean(auth.currentUser);
+    const redirectPendingAtBoot = hasPendingGoogleRedirect();
+
+    const applySignedInUser = (user: NonNullable<typeof auth.currentUser>) => {
+      seenSignedInUser = true;
+      setAuthReadyUser(true);
+      setHasLocalSession(true);
+      setCurrentUserBadge({
+        name: user.displayName || user.email?.split('@')[0] || 'مستخدم',
+        email: user.email || undefined,
+        photoURL: user.photoURL || undefined,
+      });
+      // Admin verification is strictly non-blocking: failures never sign out or block normal entry.
+      void verifyServerAdminSession(user)
+        .then((verified) => {
+          if (!active) return;
+          setIsOwnerAdmin(Boolean(verified));
+          if (!verified) {
+            setIsAdminOpen(false);
+            setCreateWorkCategory(null);
+          }
+        })
+        .catch(() => {
+          if (!active) return;
+          setIsOwnerAdmin(isVerifiedAdminUser(user));
+        });
+    };
+
+    const maybeClearIfTrulySignedOut = () => {
+      if (!active || !resolvedAuthOnce || !resolvedAuthReadyOnce || !resolvedRedirectOnce) return;
+      if (auth.currentUser || seenSignedInUser) return;
+      setAuthReadyUser(false);
+      setHasLocalSession(false);
+      setIsOwnerAdmin(false);
+      setIsAdminOpen(false);
+      setCreateWorkCategory(null);
+      setCurrentUserBadge(null);
+    };
+
+    // Safety cap so initial auth boot wait never hangs on restricted networks
+    const settleTimeoutId = window.setTimeout(() => {
+      if (!active) return;
+      setAuthStateSettled(true);
+      setRedirectResultSettled(true);
+    }, redirectPendingAtBoot ? 10000 : 6000);
 
     const unsubscribeAuth = subscribeAuthState((user, ready) => {
       if (!active) return;
-      const isSignedIn = Boolean(ready && user);
-      const isAdmin = Boolean(ready && user && isVerifiedAdminUser(user));
-      setAuthReadyUser(isSignedIn);
-      setHasLocalSession(isSignedIn);
-      setIsOwnerAdmin(isAdmin);
-      if (!isAdmin) {
-        setIsAdminOpen(false);
-        setCreateWorkCategory(null);
+      if (ready) {
+        resolvedAuthOnce = true;
+        setAuthStateSettled(true);
       }
-      if (isSignedIn && user) {
-        setCurrentUserBadge({
-          name: user.displayName || user.email?.split('@')[0] || 'مستخدم',
-          email: user.email || undefined,
-          photoURL: user.photoURL || undefined,
-        });
+      const effectiveUser = user || auth.currentUser;
+      if (effectiveUser) {
+        applySignedInUser(effectiveUser);
       } else if (ready) {
-        setCurrentUserBadge(null);
+        seenSignedInUser = false;
+        maybeClearIfTrulySignedOut();
       }
     });
 
-    void resolveGoogleRedirectResult().then((res) => {
-      if (!active || !res.user) return;
-      setAuthReadyUser(true);
-      setHasLocalSession(true);
-      setIsOwnerAdmin(isVerifiedAdminUser(res.user));
-    });
+    void auth
+      .authStateReady()
+      .catch(() => {
+        // Non-fatal: continue waiting on onAuthStateChanged / getRedirectResult
+      })
+      .finally(() => {
+        if (!active) return;
+        resolvedAuthReadyOnce = true;
+        if (auth.currentUser) {
+          applySignedInUser(auth.currentUser);
+        } else {
+          maybeClearIfTrulySignedOut();
+        }
+      });
+
+    void resolveGoogleRedirectResult()
+      .then((res) => {
+        if (!active) return;
+        const effectiveUser = res.user || auth.currentUser;
+        if (effectiveUser) {
+          applySignedInUser(effectiveUser);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: errors are surfaced inside AccessGateScreen when truly signed out
+      })
+      .finally(() => {
+        if (!active) return;
+        resolvedRedirectOnce = true;
+        setRedirectResultSettled(true);
+        maybeClearIfTrulySignedOut();
+      });
 
     void syncGlobalWallpaperBrightness();
+    void syncGlobalWallpapers();
+
+    const handleAdminEmailsChanged = () => {
+      if (!active || !auth.currentUser) return;
+      void verifyServerAdminSession(auth.currentUser)
+        .then((verified) => {
+          if (!active) return;
+          setIsOwnerAdmin(Boolean(verified));
+          if (!verified) {
+            setIsAdminOpen(false);
+            setCreateWorkCategory(null);
+          }
+        })
+        .catch(() => {
+          if (!active || !auth.currentUser) return;
+          setIsOwnerAdmin(isVerifiedAdminUser(auth.currentUser));
+        });
+    };
+    window.addEventListener(ADMIN_EMAILS_CHANGED_EVENT, handleAdminEmailsChanged);
 
     void fetchAccessGateConfig()
       .then((cfg) => {
@@ -308,7 +449,9 @@ export default function App() {
     window.addEventListener(ACCESS_GATE_UPDATED_EVENT, handleGateUpdated);
     return () => {
       active = false;
+      window.clearTimeout(settleTimeoutId);
       unsubscribeAuth();
+      window.removeEventListener(ADMIN_EMAILS_CHANGED_EVENT, handleAdminEmailsChanged);
       window.removeEventListener(ACCESS_GATE_UPDATED_EVENT, handleGateUpdated);
     };
   }, []);
@@ -386,7 +529,7 @@ export default function App() {
       scheduleIdleTimer();
     };
 
-    const events = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'click'];
+    const events = ['mousemove', 'mousedown', 'pointerdown', 'keydown', 'touchstart', 'click'];
     events.forEach((ev) => window.addEventListener(ev, handleUserActivity, { passive: true }));
     scheduleIdleTimer();
 
@@ -525,14 +668,165 @@ export default function App() {
     allEffectiveMedia[0] ||
     null;
 
+  const [trailersMap, setTrailersMap] = React.useState<Record<string, TmdbBatchTrailerEntry>>(() =>
+    readCachedTrailersMap()
+  );
+  const [trailersConfigured, setTrailersConfigured] = React.useState<boolean>(true);
+  const [trailersLoadedOnce, setTrailersLoadedOnce] = React.useState<boolean>(false);
+
+  // Batch-check TMDB YouTube trailers/teasers for TV series (cached locally + server memory)
+  React.useEffect(() => {
+    const tvCandidates = [
+      ...allTvWorks,
+      ...trendingWorks.filter((w) => w.category === 'tv'),
+    ];
+    const seen = new Set<string>();
+    const uniquePayload = tvCandidates
+      .filter((w) => {
+        if (seen.has(w.id)) return false;
+        seen.add(w.id);
+        return true;
+      })
+      .slice(0, 36)
+      .map((w) => ({
+        key: w.id,
+        tmdbId: w.tmdbId,
+        mediaType: 'tv' as const,
+        title: w.title,
+        originalTitle: w.originalTitle,
+      }));
+
+    if (uniquePayload.length === 0) return;
+
+    let active = true;
+    void fetchTmdbTrailersBatch(uniquePayload).then((res) => {
+      if (!active) return;
+      setTrailersConfigured(res.configured);
+      setTrailersMap(res.map);
+      setTrailersLoadedOnce(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [allTvWorks.length, trendingWorks]);
+
+  // Batch-check TMDB trailers for the currently selected provider works so trailers stay strictly scoped to that platform
+  React.useEffect(() => {
+    if (!selectedProviderId || providerHeroState.providerId !== selectedProviderId) return;
+    const missing = providerHeroState.works
+      .filter((w) => !trailersMap[w.id])
+      .slice(0, 16)
+      .map((w) => ({
+        key: w.id,
+        tmdbId: w.tmdbId,
+        mediaType: (w.category === 'movie' ? 'movie' : 'tv') as 'movie' | 'tv',
+        title: w.title,
+        originalTitle: w.originalTitle,
+      }));
+    if (missing.length === 0) return;
+
+    let active = true;
+    void fetchTmdbTrailersBatch(missing).then((res) => {
+      if (!active || !res?.map) return;
+      setTrailersMap((prev) => ({ ...prev, ...res.map }));
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedProviderId, providerHeroState]);
+
+  const homeTvWorks = React.useMemo(() => {
+    const baseTv = allTvWorks.length > 0 ? allTvWorks : trendingWorks.filter((w) => w.category === 'tv');
+    return dedupeWorks([
+      ...baseTv,
+      ...trendingWorks.filter((w) => w.category === 'tv'),
+    ]);
+  }, [allTvWorks, trendingWorks]);
+
+  const heroTvWithTrailers = React.useMemo(() => {
+    if (!trailersConfigured) return homeTvWorks;
+    const verifiedWithTrailer = homeTvWorks.filter((w) => Boolean(trailersMap[w.id]?.trailer?.key));
+    if (verifiedWithTrailer.length > 0) return verifiedWithTrailer;
+    return trailersLoadedOnce ? [] : homeTvWorks;
+  }, [homeTvWorks, trailersConfigured, trailersMap, trailersLoadedOnce]);
+
+  const topTenTvWorks = React.useMemo(() => {
+    const sorted = [...homeTvWorks].sort((a, b) => (b.rating || 0) - (a.rating || 0));
+    return dedupeWorks(sorted, { maxItems: 10 });
+  }, [homeTvWorks]);
+
   const trendingWideWorks = React.useMemo(() => {
-    if (trendingWorks.length > 0) {
-      return trendingWorks.slice(0, 8);
+    const pool =
+      trendingWorks.length > 0
+        ? trendingWorks
+        : [...allEffectiveMedia].sort((a, b) => (b.rating || 0) - (a.rating || 0));
+    const uniqueWithoutTopTv = dedupeWorks(pool, { excludeWorks: topTenTvWorks, maxItems: 12 });
+    return uniqueWithoutTopTv.length >= 4
+      ? uniqueWithoutTopTv
+      : dedupeWorks(pool, { maxItems: 12 });
+  }, [trendingWorks, allEffectiveMedia, topTenTvWorks]);
+
+  const homeMovieWorks = React.useMemo(() => {
+    const trendingMovies = trendingWorks.filter((w) => w.category === 'movie');
+    return dedupeWorks([...allMovieWorks, ...trendingMovies]);
+  }, [allMovieWorks, trendingWorks]);
+
+  const topTenAnimeWorks = React.useMemo(() => {
+    const sorted = [...allAnimeWorks].sort((a, b) => (b.rating || 0) - (a.rating || 0));
+    const dedupedAll = dedupeWorks(sorted);
+    const excludeNearby = [...topTenTvWorks, ...trendingWideWorks];
+    const withoutNearby = dedupeWorks(dedupedAll, { excludeWorks: excludeNearby, maxItems: 10 });
+    return withoutNearby.length >= Math.min(dedupedAll.length, 6)
+      ? withoutNearby
+      : dedupedAll.slice(0, 10);
+  }, [allAnimeWorks, topTenTvWorks, trendingWideWorks]);
+
+  const topTenAnimationWorks = React.useMemo(() => {
+    const sorted = [...allDubbedWorks].sort((a, b) => (b.rating || 0) - (a.rating || 0));
+    const dedupedAll = dedupeWorks(sorted);
+    const excludeNearby = [...topTenTvWorks, ...trendingWideWorks, ...topTenAnimeWorks];
+    const withoutNearby = dedupeWorks(dedupedAll, { excludeWorks: excludeNearby, maxItems: 10 });
+    return withoutNearby.length >= Math.min(dedupedAll.length, 6)
+      ? withoutNearby
+      : dedupedAll.slice(0, 10);
+  }, [allDubbedWorks, topTenTvWorks, trendingWideWorks, topTenAnimeWorks]);
+
+  // Restrict Hero Carousel strictly to the selected platform when a platform is active
+  const heroFeaturedWorks = React.useMemo(() => {
+    if (selectedProviderId) {
+      if (providerHeroState.providerId !== selectedProviderId) {
+        return [];
+      }
+      const platformWorks = providerHeroState.works;
+      if (platformWorks.length === 0) return [];
+      const tvWorks = platformWorks.filter((w) => w.category === 'tv');
+      const movieWorks = platformWorks.filter((w) => w.category !== 'tv');
+      const prioritizedPool = tvWorks.length > 0 ? [...tvWorks, ...movieWorks] : platformWorks;
+      if (isAppleTvMode || seriesWithTrailersOnly) {
+        const verifiedPlatformTrailers = prioritizedPool.filter((w) =>
+          Boolean(trailersMap[w.id]?.trailer?.key)
+        );
+        if (verifiedPlatformTrailers.length > 0) return verifiedPlatformTrailers;
+      }
+      return prioritizedPool;
     }
-    return [...allEffectiveMedia]
-      .sort((a, b) => (b.rating || 0) - (a.rating || 0))
-      .slice(0, 8);
-  }, [trendingWorks, allEffectiveMedia]);
+
+    if (isAppleTvMode || seriesWithTrailersOnly) {
+      if (heroTvWithTrailers.length > 0) return heroTvWithTrailers;
+      if (homeTvWorks.length > 0) return homeTvWorks;
+      return filteredHomeMedia.filter((w) => w.category === 'tv');
+    }
+    return filteredHomeMedia;
+  }, [
+    selectedProviderId,
+    providerHeroState,
+    trailersMap,
+    isAppleTvMode,
+    seriesWithTrailersOnly,
+    heroTvWithTrailers,
+    homeTvWorks,
+    filteredHomeMedia,
+  ]);
 
   const handleResumeWatchHistory = (item: WatchHistoryItem) => {
     const matchedSeries = allEffectiveMedia.find((s) => s.id === item.seriesId);
@@ -573,13 +867,19 @@ export default function App() {
       (room.tmdbId > 0 ? allEffectiveMedia.find((s) => s.tmdbId === room.tmdbId) : undefined);
 
     if (matchedSeries) {
+      const targetSeason = (matchedSeries.seasons || []).find(
+        (s) => s.seasonNumber === room.seasonNumber
+      );
+      const seasonEps = targetSeason?.episodes || [];
       const allEps =
         matchedSeries.seasons && matchedSeries.seasons.length > 0
           ? matchedSeries.seasons.flatMap((s) => s.episodes || [])
           : matchedSeries.episodes || [];
       const matchedEp =
+        seasonEps.find((e) => e.id === room.episodeId) ||
         allEps.find((e) => e.id === room.episodeId) ||
-        allEps.find((e) => e.episodeNumber === room.episodeNumber);
+        seasonEps.find((e) => e.episodeNumber === room.episodeNumber) ||
+        (!targetSeason ? allEps.find((e) => e.episodeNumber === room.episodeNumber) : undefined);
 
       if (matchedEp) {
         setActiveVideoSession({ series: matchedSeries, episode: matchedEp });
@@ -684,12 +984,38 @@ export default function App() {
     }
   };
 
+  // Wait for both onAuthStateChanged and getRedirectResult before showing the login screen.
+  if (!canAccessSite && (!authStateSettled || !redirectResultSettled)) {
+    return (
+      <div
+        className="min-h-screen w-full flex items-center justify-center bg-[#07070a] text-white/80"
+        dir="rtl"
+      >
+        <div className="flex flex-col items-center gap-3">
+          <div className="w-8 h-8 rounded-full border-2 border-white/20 border-t-white/85 animate-spin" />
+          <span className="text-xs font-medium text-white/70">جاري التحقق من الجلسة...</span>
+        </div>
+      </div>
+    );
+  }
+
   if (!canAccessSite) {
     return (
       <AccessGateScreen
         gateConfig={gateConfig}
         onUnlocked={() => {
-          setHasLocalSession(Boolean(readLocalAuthSessionMarker()));
+          const current = auth.currentUser;
+          if (current) {
+            setAuthReadyUser(true);
+            setHasLocalSession(true);
+            setCurrentUserBadge({
+              name: current.displayName || current.email?.split('@')[0] || 'مستخدم',
+              email: current.email || undefined,
+              photoURL: current.photoURL || undefined,
+            });
+          } else {
+            setHasLocalSession(Boolean(readLocalAuthSessionMarker()));
+          }
           setIsUnlockedLocally(true);
         }}
       />
@@ -697,22 +1023,30 @@ export default function App() {
   }
 
   const isSkyGlass = !siteStyleMeta.isLight;
-  const hasCustomImageBg =
-    (siteBgConfig.mode === 'upload' || siteBgConfig.mode === 'url') &&
-    Boolean(siteBgConfig.customUrl);
-  const activeBgImageUrl = resolveSiteBackgroundImageUrl(siteBgConfig);
+  const rawProviderBgUrl =
+    currentTab === 'home' && selectedProviderId
+      ? resolveProviderWallpaperUrl(selectedProviderId)
+      : null;
+  const activeProviderBgUrl =
+    rawProviderBgUrl && rawProviderBgUrl !== brokenProviderBgUrl ? rawProviderBgUrl : null;
+  const activeBgImageUrl = activeProviderBgUrl || resolveSiteBackgroundImageUrl(siteBgConfig);
+  const hasCustomImageBg = Boolean(activeBgImageUrl);
 
   return (
     <div
       data-site-style={siteStyleId}
       style={
-        siteStyleMeta.isLight && !hasCustomImageBg
+        isAppleTvMode
+          ? hasCustomImageBg
+            ? { backgroundColor: '#07070a' }
+            : { background: 'var(--aniverse-bg-gradient)' }
+          : siteStyleMeta.isLight && !hasCustomImageBg
           ? { backgroundColor: siteStyleMeta.bgHex }
           : {
               background: activeBgPreset.gradient,
             }
       }
-      className={`relative min-h-screen w-full max-w-full overflow-x-hidden flex flex-col font-sans transition-colors duration-300 ${
+      className={`relative min-h-screen w-full max-w-full overflow-x-clip flex flex-col font-sans transition-colors duration-300 ${
         siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white'
       }`}
       dir="rtl"
@@ -728,6 +1062,11 @@ export default function App() {
               src={activeBgImageUrl}
               alt=""
               referrerPolicy="no-referrer"
+              onError={() => {
+                if (activeProviderBgUrl) {
+                  setBrokenProviderBgUrl(activeProviderBgUrl);
+                }
+              }}
               style={{
                 imageRendering: 'auto',
                 filter: 'var(--aniverse-bg-filter)',
@@ -760,7 +1099,11 @@ export default function App() {
         }}
         onOpenFeaturedReader={handleOpenAdventureTimeReader}
         onOpenSearch={() => setIsSearchModalOpen(true)}
-        onOpenStyles={() => setIsStyleModalOpen(true)}
+        onOpenStyles={() => {
+          setStyleModalInitialTab('styles');
+          setStyleModalFocusProviderId(null);
+          setIsStyleModalOpen(true);
+        }}
         onOpenFavorites={() => setIsFavoritesOpen(true)}
         onOpenImport={isOwnerAdmin ? () => setIsAdminOpen(true) : undefined}
         totalWorksCount={allEffectiveMedia.length + COMICS_DATA.length}
@@ -787,20 +1130,36 @@ export default function App() {
         }}
       />
 
-      {/* Main Content Area (extra bottom padding on mobile for floating Bottom Nav) */}
+      {/* Main Content Area (safe-area aware padding on mobile for floating Bottom Nav) */}
       <main
-        className={`relative z-10 flex-1 w-full max-w-full overflow-x-hidden pb-24 lg:pb-16 ${
-          currentTab === 'home' ? '' : 'pt-14 lg:pt-16 lg:pr-14'
+        className={`relative z-10 flex-1 w-full max-w-full overflow-x-clip pb-[calc(6.25rem+env(safe-area-inset-bottom))] lg:pb-16 ${
+          currentTab === 'home' ? '' : 'pt-[calc(3rem+env(safe-area-inset-top))] lg:pt-16 lg:pr-14'
         }`}
       >
         {/* VIEW: HOME PAGE (Reference Charcoal Glass Bento Layout) */}
         {currentTab === 'home' && (
-          <div className="space-y-8 sm:space-y-12 overflow-x-hidden">
+          <div className="space-y-8 sm:space-y-12 overflow-x-clip">
             {/* Hero Banner + Desktop Side Rail + Desktop 'قد يعجبك' + Mobile New Eps & Continue Watching */}
             <StyledHeroShowcase
               styleId={siteStyleId}
-              featuredWorks={filteredHomeMedia}
-              allWorks={allEffectiveMedia}
+              featuredWorks={heroFeaturedWorks}
+              allWorks={
+                selectedProviderId && providerHeroState.providerId === selectedProviderId
+                  ? providerHeroState.works
+                  : allEffectiveMedia
+              }
+              trailersMap={trailersMap}
+              providerKey={selectedProviderId}
+              providerLabel={
+                selectedProviderId
+                  ? ENTERTAINMENT_PROVIDERS.find((p) => p.id === selectedProviderId)?.label ||
+                    selectedProviderId
+                  : null
+              }
+              isLoading={
+                Boolean(selectedProviderId) &&
+                (providerHeroState.providerId !== selectedProviderId || providerHeroState.loading)
+              }
               comics={COMICS_DATA}
               watchHistory={watchHistory}
               activeHomeFilter={activeHomeFilter}
@@ -819,435 +1178,558 @@ export default function App() {
               }}
             />
 
-            {/* Continue Watching Horizontal Row (Desktop only below Bento when user has >3 items) */}
-            {watchHistory.length > 0 && (
-              <section className="hidden lg:block max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8">
-                <div className="flex items-center justify-between gap-2 mb-3.5">
-                  <h2
-                    className={`text-lg sm:text-xl font-black flex items-center gap-2 ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
-                    }`}
-                  >
-                    <Clock className="w-4 h-4 sm:w-5 sm:h-5 text-white/90 shrink-0" />
-                    <span>متابعة المشاهدة</span>
-                  </h2>
-                  <span
-                    className={`text-xs font-semibold tabular-nums ${
-                      siteStyleMeta.isLight ? 'text-neutral-500' : 'text-white/80'
-                    }`}
-                  >
-                    {watchHistory.length} أعمال
-                  </span>
-                </div>
+            {isAppleTvMode ? (
+              <>
+                {/* Entertainment Networks & Providers Row (Netflix, Apple TV+, HBO, etc.) */}
+                <ProvidersRow
+                  selectedProviderId={selectedProviderId}
+                  onSelectProvider={(id) => {
+                    setBrokenProviderBgUrl(null);
+                    setSelectedProviderId(id);
+                    setProviderHeroState({
+                      providerId: id,
+                      loading: Boolean(id),
+                      works: [],
+                    });
+                  }}
+                  onProviderWorksChange={setProviderHeroState}
+                  onSelectMedia={(s) => setSelectedDubForDetail(s)}
+                  onPlayMedia={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
+                  onOpenProviderWallpaper={(providerId) => {
+                    setStyleModalInitialTab('providers');
+                    setStyleModalFocusProviderId(providerId);
+                    setIsStyleModalOpen(true);
+                  }}
+                />
 
-                <div className="flex items-stretch gap-3 sm:gap-4 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-1">
-                  {watchHistory.map((item) => {
-                    const pct =
-                      item.duration > 0
-                        ? Math.min(100, Math.round((item.currentTime / item.duration) * 100))
-                        : 0;
-                    return (
+                {!selectedProviderId && (
+                <>
+                {/* Row 1: أفضل 10 مسلسلات */}
+                {topTenTvWorks.length > 0 && (
+                  <TopTenRow
+                    title="أفضل 10 مسلسلات"
+                    items={topTenTvWorks}
+                    onSelectSeries={(s) => setSelectedDubForDetail(s)}
+                    onSeeAll={() => {
+                      setCurrentTab('tv');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                  />
+                )}
+
+                {/* Row 2: أعلى شهرة الآن */}
+                {trendingWideWorks.length > 0 && (
+                  <SingleRowCarousel
+                    title={
+                      <>
+                        <Flame className="w-4 h-4 sm:w-5 sm:h-5 text-white/90 shrink-0" />
+                        <span>أعلى شهرة الآن</span>
+                      </>
+                    }
+                    isLightMode={Boolean(siteStyleMeta.isLight)}
+                    scrollStepPx={620}
+                  >
+                    {trendingWideWorks.map((work) => (
                       <div
-                        key={item.seriesId}
-                        onClick={() => handleResumeWatchHistory(item)}
-                        className={`group relative w-[74vw] sm:w-[270px] shrink-0 snap-start rounded-[20px] overflow-hidden border cursor-pointer transition-all ${
-                          isSkyGlass
-                            ? 'glass-card-surface border-white/45 hover:border-white/80'
-                            : 'glass-card-surface hover:border-white/60'
-                        }`}
+                        key={work.id}
+                        className="w-[78vw] sm:w-[320px] lg:w-[350px] shrink-0 snap-start"
                       >
-                        <div className="relative aspect-[16/9] w-full bg-[#2b5ea8]/40 overflow-hidden">
-                          {item.thumbnail ? (
-                            <img
-                              src={item.thumbnail}
-                              alt={item.seriesTitle}
-                              className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
-                              loading="lazy"
-                              referrerPolicy="no-referrer"
-                            />
-                          ) : (
-                            <div className="w-full h-full bg-gradient-to-br from-[#4f92e4]/60 to-[#244691]/80 flex items-center justify-center">
-                              <Play className="w-7 h-7 text-white/60" />
-                            </div>
-                          )}
-                          <div className="absolute inset-0 bg-gradient-to-t from-[#101e47]/85 via-[#18306a]/25 to-transparent" />
-
-                          {/* Remove from history */}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              removeWatchHistoryItem(item.seriesId);
-                            }}
-                            aria-label="إزالة من متابعة المشاهدة"
-                            className="absolute top-2 left-2 w-7 h-7 rounded-full bg-[#1a3470]/65 hover:bg-[#1a3470]/90 border border-white/30 text-white flex items-center justify-center cursor-pointer transition-colors"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-
-                          {/* Bottom details + circular play button */}
-                          <div className="absolute inset-x-0 bottom-0 p-3 flex items-end justify-between gap-2">
-                            <div className="min-w-0 flex-1 text-right">
-                              <div className="text-xs sm:text-sm font-black text-white truncate">
-                                {item.seriesTitle}
-                              </div>
-                              <div className="text-[11px] text-white/90 tabular-nums whitespace-nowrap shrink-0 mt-0.5">
-                                موسم {item.seasonNumber} · حلقة {item.episodeNumber}
-                                {item.currentTime > 0
-                                  ? ` · ${formatWatchTime(item.currentTime)}`
-                                  : ''}
-                              </div>
-                            </div>
-                            <span
-                              className="w-9 h-9 rounded-full bg-white text-[#2e58b8] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform"
-                            >
-                              <Play className="w-3.5 h-3.5 translate-x-[0.5px] fill-[#2e58b8] text-[#2e58b8]" />
-                            </span>
-                          </div>
-
-                          {/* Progress bar */}
-                          {pct > 0 && (
-                            <div className="absolute inset-x-0 bottom-0 h-1 bg-white/30">
-                              <div
-                                className="h-full bg-white transition-all"
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                          )}
-                        </div>
+                        <DubSeriesCard
+                          series={work}
+                          variant="wide"
+                          onSelectSeries={(s) => setSelectedDubForDetail(s)}
+                          onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
+                        />
                       </div>
-                    );
-                  })}
-                </div>
-              </section>
-            )}
+                    ))}
+                  </SingleRowCarousel>
+                )}
 
-            {/* Trending Wide Cards Row (Apple TV Mobile Wide Showcase) */}
-            {trendingWideWorks.length > 0 && (
-              <section className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8">
-                <div className="flex items-center justify-between gap-2 mb-3.5">
-                  <h2
-                    className={`text-lg sm:text-xl font-black flex items-center gap-2 ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
-                    }`}
-                  >
-                    <Flame className="w-4 h-4 sm:w-5 sm:h-5 text-white/90 shrink-0" />
-                    <span>الرائج الآن</span>
-                  </h2>
-                  <span
-                    className={`text-xs font-semibold whitespace-nowrap ${
-                      siteStyleMeta.isLight ? 'text-neutral-500' : 'text-white/80'
-                    }`}
-                  >
-                    مختارات اليوم
-                  </span>
-                </div>
-
-                {/* Mobile horizontal wide cards -> Desktop crisp 3-col grid */}
-                <div className="flex lg:grid lg:grid-cols-3 gap-3 sm:gap-4 overflow-x-auto lg:overflow-visible no-scrollbar snap-x snap-mandatory pb-1">
-                  {trendingWideWorks.map((work) => (
-                    <div
-                      key={work.id}
-                      className="w-[82vw] sm:w-[340px] lg:w-auto shrink-0 snap-start"
-                    >
-                      <DubSeriesCard
-                        series={work}
-                        variant="wide"
-                        onSelectSeries={(s) => setSelectedDubForDetail(s)}
-                        onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
-                      />
-                    </div>
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* Mobile-only Compact 3-Column Active Section Grid ("قد يعجبك" / active filter) */}
-            {filteredHomeMedia.length > 0 && (
-              <section className="lg:hidden max-w-[1380px] mx-auto px-3.5 sm:px-6">
-                <div className="flex items-center justify-between gap-2 mb-2.5">
-                  <h2
-                    className={`text-sm font-black ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
-                    }`}
-                  >
-                    {activeHomeFilter === 'all' ? 'قد يعجبك' : activeFilterLabel}
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => setIsSearchModalOpen(true)}
-                    className="glass-pill glass-pill-hover px-3.5 py-1 rounded-full text-[11px] font-bold text-white cursor-pointer whitespace-nowrap shrink-0 transition-colors"
-                  >
-                    عرض الكل
-                  </button>
-                </div>
-
-                <div className="grid grid-cols-3 gap-2">
-                  {filteredHomeMedia.slice(0, 9).map((work) => (
-                    <DubSeriesCard
-                      key={`mob-grid-${work.id}`}
-                      series={work}
-                      onSelectSeries={(s) => setSelectedDubForDetail(s)}
-                      onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* Section 1: Anime Compact Carousel / 5-6 Col Grid */}
-            {allAnimeWorks.length > 0 && (
-              <section className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8">
-                <div className="flex items-center justify-between gap-2 mb-3">
-                  <h2
-                    className={`text-base sm:text-xl font-black ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
-                    }`}
-                  >
-                    الأنمي
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => {
+                {/* Row 3: أفضل 10 أنميات */}
+                {topTenAnimeWorks.length > 0 && (
+                  <TopTenRow
+                    title="أفضل 10 أنميات"
+                    items={topTenAnimeWorks}
+                    onSelectSeries={(s) => setSelectedDubForDetail(s)}
+                    onSeeAll={() => {
                       setCurrentTab('anime');
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
-                    className={`glass-pill glass-pill-hover px-3 py-1 rounded-full text-xs font-bold flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                      siteStyleMeta.isLight ? 'text-neutral-800' : 'text-white'
-                    }`}
-                  >
-                    <span>عرض الكل</span>
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                </div>
+                  />
+                )}
 
-                <div className="flex sm:grid sm:grid-cols-4 md:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-3 overflow-x-auto sm:overflow-visible no-scrollbar snap-x snap-mandatory pb-1">
-                  {allAnimeWorks.slice(0, 12).map((anime) => (
-                    <div
-                      key={anime.id}
-                      className="w-[31vw] max-w-[130px] sm:w-auto sm:max-w-none shrink-0 snap-start"
-                    >
-                      <DubSeriesCard
-                        series={anime}
-                        onSelectSeries={(s) => setSelectedDubForDetail(s)}
-                        onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
-                      />
-                    </div>
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* Section 2: TV Series Carousel / Grid */}
-            <section className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8">
-              <div className="flex items-center justify-between gap-2 mb-3.5">
-                <h2
-                  className={`text-lg sm:text-2xl font-black ${
-                    siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
-                  }`}
-                >
-                  المسلسلات
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCurrentTab('tv');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
-                  }}
-                  className={`glass-pill glass-pill-hover px-3.5 py-1 rounded-full text-xs sm:text-sm font-bold flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    siteStyleMeta.isLight ? 'text-neutral-800' : 'text-white'
-                  }`}
-                >
-                  <span>عرض الكل</span>
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-              </div>
-
-              {allTvWorks.length > 0 ? (
-                <div className="flex sm:grid sm:grid-cols-4 md:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-3 overflow-x-auto sm:overflow-visible no-scrollbar snap-x snap-mandatory pb-1">
-                  {allTvWorks.slice(0, 12).map((series) => (
-                    <div
-                      key={series.id}
-                      className="w-[31vw] max-w-[130px] sm:w-auto sm:max-w-none shrink-0 snap-start"
-                    >
-                      <DubSeriesCard
-                        series={series}
-                        onSelectSeries={(s) => setSelectedDubForDetail(s)}
-                        onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
-                      />
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div
-                  onClick={() => {
-                    setCurrentTab('tv');
-                    window.scrollTo({ top: 0, behavior: 'smooth' });
-                  }}
-                  className="glass-azure-panel rounded-[26px] p-5 sm:p-7 flex flex-col sm:flex-row items-center justify-between gap-4 cursor-pointer hover:border-white/70 transition-colors"
-                >
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <div className="w-11 h-11 rounded-2xl bg-white/25 border border-white/40 backdrop-blur-md flex items-center justify-center text-white shrink-0">
-                      <MonitorPlay className="w-5 h-5" />
-                    </div>
-                    <div className="min-w-0">
-                      <h3 className="text-sm sm:text-base font-black text-white">
-                        المسلسلات التلفزيونية
-                      </h3>
-                      <p className="text-xs text-white/90 mt-0.5">
-                        تصفح المسلسلات العالمية بمواسمها وحلقاتها الكاملة
-                      </p>
-                    </div>
-                  </div>
-                  <span className="px-5 py-2 rounded-full bg-white text-[#2e58b8] font-bold text-xs whitespace-nowrap shrink-0">
-                    فتح القسم
-                  </span>
-                </div>
-              )}
-            </section>
-
-            {/* Section 3: Movies Carousel / Grid */}
-            {allMovieWorks.length > 0 && (
-              <section className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8">
-                <div className="flex items-center justify-between gap-2 mb-3.5">
-                  <h2
-                    className={`text-lg sm:text-2xl font-black ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
-                    }`}
-                  >
-                    الأفلام
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setCurrentTab('movies');
-                      window.scrollTo({ top: 0, behavior: 'smooth' });
-                    }}
-                    className={`glass-pill glass-pill-hover px-3.5 py-1 rounded-full text-xs sm:text-sm font-bold flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                      siteStyleMeta.isLight ? 'text-neutral-800' : 'text-white'
-                    }`}
-                  >
-                    <span>عرض الكل</span>
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="flex sm:grid sm:grid-cols-4 md:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-3 overflow-x-auto sm:overflow-visible no-scrollbar snap-x snap-mandatory pb-1">
-                  {allMovieWorks.slice(0, 12).map((movie) => (
-                    <div
-                      key={movie.id}
-                      className="w-[31vw] max-w-[130px] sm:w-auto sm:max-w-none shrink-0 snap-start"
-                    >
-                      <DubSeriesCard
-                        series={movie}
-                        onSelectSeries={(s) => setSelectedDubForDetail(s)}
-                        onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
-                      />
-                    </div>
-                  ))}
-                </div>
-              </section>
-            )}
-
-            {/* Section 4: Animation & Cartoon Carousel / Grid */}
-            {allDubbedWorks.length > 0 && (
-              <section className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8">
-                <div className="flex items-center justify-between gap-2 mb-3.5">
-                  <h2
-                    className={`text-lg sm:text-2xl font-black ${
-                      siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
-                    }`}
-                  >
-                    الأنميشن والكرتون
-                  </h2>
-                  <button
-                    type="button"
-                    onClick={() => {
+                {/* Row 4: أفضل 10 مسلسلات أنيميشن */}
+                {topTenAnimationWorks.length > 0 && (
+                  <TopTenRow
+                    title="أفضل 10 مسلسلات أنيميشن"
+                    items={topTenAnimationWorks}
+                    onSelectSeries={(s) => setSelectedDubForDetail(s)}
+                    onSeeAll={() => {
                       setCurrentTab('dubbed');
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
-                    className={`glass-pill glass-pill-hover px-3.5 py-1 rounded-full text-xs sm:text-sm font-bold flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                      siteStyleMeta.isLight ? 'text-neutral-800' : 'text-white'
-                    }`}
+                  />
+                )}
+
+                {/* Free Forever Adaptive Glass Banner (Reference Tilted Poster Mosaic + Bottom-Left Card) */}
+                <FreeForeverBanner
+                  sampleWorks={allEffectiveMedia}
+                  onOpenStyles={() => {
+                    setStyleModalInitialTab('styles');
+                    setStyleModalFocusProviderId(null);
+                    setIsStyleModalOpen(true);
+                  }}
+                  onSelectMedia={(s) => setSelectedDubForDetail(s)}
+                />
+
+                {/* Movies Single-Row Carousel (unblocked on the rest of the page) */}
+                {homeMovieWorks.length > 0 && (
+                  <SingleRowCarousel
+                    title="الأفلام"
+                    actionLabel="عرض الكل"
+                    onAction={() => {
+                      setCurrentTab('movies');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    isLightMode={Boolean(siteStyleMeta.isLight)}
                   >
-                    <span>عرض الكل</span>
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                </div>
+                    {homeMovieWorks.slice(0, 18).map((movie) => (
+                      <div
+                        key={movie.id}
+                        className="w-[36vw] max-w-[155px] sm:w-[165px] lg:w-[180px] shrink-0 snap-start"
+                      >
+                        <DubSeriesCard
+                          series={movie}
+                          onSelectSeries={(s) => setSelectedDubForDetail(s)}
+                          onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
+                        />
+                      </div>
+                    ))}
+                  </SingleRowCarousel>
+                )}
 
-                <div className="flex sm:grid sm:grid-cols-4 md:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-3 overflow-x-auto sm:overflow-visible no-scrollbar snap-x snap-mandatory pb-1">
-                  {allDubbedWorks.slice(0, 12).map((series) => (
-                    <div
-                      key={series.id}
-                      className="w-[31vw] max-w-[130px] sm:w-auto sm:max-w-none shrink-0 snap-start"
-                    >
-                      <DubSeriesCard
-                        series={series}
-                        onSelectSeries={(s) => setSelectedDubForDetail(s)}
-                        onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
-                      />
+                {/* Comics Single-Row Carousel */}
+                {COMICS_DATA.length > 0 && (
+                  <SingleRowCarousel
+                    title="الكوميكس"
+                    actionLabel="عرض الكل"
+                    onAction={() => {
+                      setCurrentTab('comics');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    isLightMode={Boolean(siteStyleMeta.isLight)}
+                  >
+                    {COMICS_DATA.map((comic) => (
+                      <div
+                        key={comic.id}
+                        className="w-[36vw] max-w-[155px] sm:w-[165px] lg:w-[180px] shrink-0 snap-start"
+                      >
+                        <ComicCard
+                          comic={comic}
+                          onSelect={(c) => setSelectedComicForDetail(c)}
+                          onQuickRead={(c) =>
+                            setActiveReadingSession({ comic: c, chapter: c.chapters[0] })
+                          }
+                        />
+                      </div>
+                    ))}
+                  </SingleRowCarousel>
+                )}
+
+                {/* Continue Watching Horizontal Row (Desktop, adaptive neutral glass) */}
+                {watchHistory.length > 0 && (
+                  <section className="hidden lg:block max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8">
+                    <div className="flex items-center justify-between gap-2 mb-3.5">
+                      <h2 className="text-lg sm:text-xl font-black flex items-center gap-2 text-white">
+                        <Clock className="w-4 h-4 sm:w-5 sm:h-5 text-white/90 shrink-0" />
+                        <span>متابعة المشاهدة</span>
+                      </h2>
+                      <span className="text-xs font-semibold tabular-nums text-white/75">
+                        {watchHistory.length} أعمال
+                      </span>
                     </div>
-                  ))}
-                </div>
-              </section>
-            )}
 
-            {/* Section 5: Comics Carousel / Grid */}
-            <section className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8">
-              <div className="flex items-center justify-between gap-2 mb-3.5">
-                <h2
-                  className={`text-lg sm:text-2xl font-black ${
-                    siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
-                  }`}
-                >
-                  الكوميكس
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
+                    <div className="flex flex-nowrap items-stretch gap-3 sm:gap-4 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-1 apple-tv-edge-scroll">
+                      {watchHistory.map((item) => {
+                        const pct =
+                          item.duration > 0
+                            ? Math.min(100, Math.round((item.currentTime / item.duration) * 100))
+                            : 0;
+                        return (
+                          <div
+                            key={item.seriesId}
+                            onClick={() => handleResumeWatchHistory(item)}
+                            className="group relative w-[270px] shrink-0 snap-start rounded-[20px] overflow-hidden bg-white/5 border border-white/15 backdrop-blur-md hover:border-white/40 cursor-pointer transition-all adaptive-edge-rim"
+                          >
+                            <div className="relative aspect-[16/9] w-full bg-white/5 overflow-hidden">
+                              {item.thumbnail ? (
+                                <img
+                                  src={item.thumbnail}
+                                  alt={item.seriesTitle}
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                                  loading="lazy"
+                                  referrerPolicy="no-referrer"
+                                />
+                              ) : (
+                                <div className="w-full h-full bg-white/5 flex items-center justify-center">
+                                  <Play className="w-7 h-7 text-white/60" />
+                                </div>
+                              )}
+                              <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent" />
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  removeWatchHistoryItem(item.seriesId);
+                                }}
+                                aria-label="إزالة من متابعة المشاهدة"
+                                className="absolute top-2 left-2 w-7 h-7 rounded-full bg-black/45 hover:bg-black/75 border border-white/20 backdrop-blur-md text-white flex items-center justify-center cursor-pointer transition-colors"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+
+                              <div className="absolute inset-x-0 bottom-0 p-3 flex items-end justify-between gap-2">
+                                <div className="min-w-0 flex-1 text-right">
+                                  <div className="text-xs sm:text-sm font-black text-white truncate">
+                                    {item.seriesTitle}
+                                  </div>
+                                  <div className="text-[11px] text-white/85 tabular-nums whitespace-nowrap shrink-0 mt-0.5">
+                                    موسم {item.seasonNumber} · حلقة {item.episodeNumber}
+                                    {item.currentTime > 0
+                                      ? ` · ${formatWatchTime(item.currentTime)}`
+                                      : ''}
+                                  </div>
+                                </div>
+                                <span className="w-9 h-9 rounded-full bg-white text-neutral-950 flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform">
+                                  <Play className="w-3.5 h-3.5 translate-x-[0.5px] fill-neutral-950 text-neutral-950" />
+                                </span>
+                              </div>
+
+                              {pct > 0 && (
+                                <div className="absolute inset-x-0 bottom-0 h-1 bg-white/25">
+                                  <div
+                                    className="h-full bg-white transition-all"
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+                </>
+                )}
+              </>
+            ) : (
+              <>
+                {/* Continue Watching Horizontal Row (Desktop only below Bento when user has >3 items) */}
+                {watchHistory.length > 0 && (
+                  <section className="hidden lg:block max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8">
+                    <div className="flex items-center justify-between gap-2 mb-3.5">
+                      <h2
+                        className={`text-lg sm:text-xl font-black flex items-center gap-2 ${
+                          siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white drop-shadow-sm'
+                        }`}
+                      >
+                        <Clock className="w-4 h-4 sm:w-5 sm:h-5 text-white/90 shrink-0" />
+                        <span>متابعة المشاهدة</span>
+                      </h2>
+                      <span
+                        className={`text-xs font-semibold tabular-nums ${
+                          siteStyleMeta.isLight ? 'text-neutral-500' : 'text-white/80'
+                        }`}
+                      >
+                        {watchHistory.length} أعمال
+                      </span>
+                    </div>
+
+                    <div className="flex items-stretch gap-3 sm:gap-4 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-1">
+                      {watchHistory.map((item) => {
+                        const pct =
+                          item.duration > 0
+                            ? Math.min(100, Math.round((item.currentTime / item.duration) * 100))
+                            : 0;
+                        return (
+                          <div
+                            key={item.seriesId}
+                            onClick={() => handleResumeWatchHistory(item)}
+                            className={`group relative w-[74vw] sm:w-[270px] shrink-0 snap-start rounded-[20px] overflow-hidden border cursor-pointer transition-all ${
+                              isSkyGlass
+                                ? 'glass-card-surface border-white/45 hover:border-white/80'
+                                : 'glass-card-surface hover:border-white/60'
+                            }`}
+                          >
+                            <div className="relative aspect-[16/9] w-full bg-[#2b5ea8]/40 overflow-hidden">
+                              {item.thumbnail ? (
+                                <img
+                                  src={item.thumbnail}
+                                  alt={item.seriesTitle}
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                                  loading="lazy"
+                                  referrerPolicy="no-referrer"
+                                />
+                              ) : (
+                                <div className="w-full h-full bg-gradient-to-br from-[#4f92e4]/60 to-[#244691]/80 flex items-center justify-center">
+                                  <Play className="w-7 h-7 text-white/60" />
+                                </div>
+                              )}
+                              <div className="absolute inset-0 bg-gradient-to-t from-[#101e47]/85 via-[#18306a]/25 to-transparent" />
+
+                              {/* Remove from history */}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  removeWatchHistoryItem(item.seriesId);
+                                }}
+                                aria-label="إزالة من متابعة المشاهدة"
+                                className="absolute top-2 left-2 w-7 h-7 rounded-full bg-[#1a3470]/65 hover:bg-[#1a3470]/90 border border-white/30 text-white flex items-center justify-center cursor-pointer transition-colors"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+
+                              {/* Bottom details + circular play button */}
+                              <div className="absolute inset-x-0 bottom-0 p-3 flex items-end justify-between gap-2">
+                                <div className="min-w-0 flex-1 text-right">
+                                  <div className="text-xs sm:text-sm font-black text-white truncate">
+                                    {item.seriesTitle}
+                                  </div>
+                                  <div className="text-[11px] text-white/90 tabular-nums whitespace-nowrap shrink-0 mt-0.5">
+                                    موسم {item.seasonNumber} · حلقة {item.episodeNumber}
+                                    {item.currentTime > 0
+                                      ? ` · ${formatWatchTime(item.currentTime)}`
+                                      : ''}
+                                  </div>
+                                </div>
+                                <span
+                                  className="w-9 h-9 rounded-full bg-white text-[#2e58b8] flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform"
+                                >
+                                  <Play className="w-3.5 h-3.5 translate-x-[0.5px] fill-[#2e58b8] text-[#2e58b8]" />
+                                </span>
+                              </div>
+
+                              {/* Progress bar */}
+                              {pct > 0 && (
+                                <div className="absolute inset-x-0 bottom-0 h-1 bg-white/30">
+                                  <div
+                                    className="h-full bg-white transition-all"
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+
+                {/* Single-Row Carousel: الرائج الآن */}
+                {trendingWideWorks.length > 0 && (
+                  <SingleRowCarousel
+                    title={
+                      <>
+                        <Flame className="w-4 h-4 sm:w-5 sm:h-5 text-white/90 shrink-0" />
+                        <span>الرائج الآن</span>
+                      </>
+                    }
+                    subtitle="مختارات اليوم"
+                    isLightMode={Boolean(siteStyleMeta.isLight)}
+                    scrollStepPx={620}
+                  >
+                    {trendingWideWorks.map((work) => (
+                      <div
+                        key={work.id}
+                        className="w-[78vw] sm:w-[320px] lg:w-[350px] shrink-0 snap-start"
+                      >
+                        <DubSeriesCard
+                          series={work}
+                          variant="wide"
+                          onSelectSeries={(s) => setSelectedDubForDetail(s)}
+                          onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
+                        />
+                      </div>
+                    ))}
+                  </SingleRowCarousel>
+                )}
+
+                {/* Single-Row Carousel: المسلسلات */}
+                {homeTvWorks.length > 0 ? (
+                  <SingleRowCarousel
+                    title="المسلسلات"
+                    actionLabel="عرض الكل"
+                    onAction={() => {
+                      setCurrentTab('tv');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    isLightMode={Boolean(siteStyleMeta.isLight)}
+                  >
+                    {homeTvWorks.slice(0, 18).map((series) => (
+                      <div
+                        key={series.id}
+                        className="w-[36vw] max-w-[155px] sm:w-[165px] lg:w-[180px] shrink-0 snap-start"
+                      >
+                        <DubSeriesCard
+                          series={series}
+                          onSelectSeries={(s) => setSelectedDubForDetail(s)}
+                          onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
+                        />
+                      </div>
+                    ))}
+                  </SingleRowCarousel>
+                ) : (
+                  <section className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8">
+                    <div
+                      onClick={() => {
+                        setCurrentTab('tv');
+                        window.scrollTo({ top: 0, behavior: 'smooth' });
+                      }}
+                      className="glass-azure-panel rounded-[26px] p-5 sm:p-7 flex flex-col sm:flex-row items-center justify-between gap-4 cursor-pointer hover:border-white/50 transition-colors"
+                    >
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <div className="w-11 h-11 rounded-2xl bg-white/10 border border-white/20 backdrop-blur-md flex items-center justify-center text-white shrink-0">
+                          <MonitorPlay className="w-5 h-5" />
+                        </div>
+                        <div className="min-w-0">
+                          <h3 className="text-sm sm:text-base font-black text-white">
+                            المسلسلات التلفزيونية
+                          </h3>
+                          <p className="text-xs text-white/80 mt-0.5">
+                            تصفح المسلسلات العالمية بمواسمها وحلقاتها الكاملة
+                          </p>
+                        </div>
+                      </div>
+                      <span className="px-5 py-2 rounded-full bg-white text-neutral-950 font-bold text-xs whitespace-nowrap shrink-0">
+                        فتح القسم
+                      </span>
+                    </div>
+                  </section>
+                )}
+
+                {/* Single-Row Carousel: الأفلام */}
+                {homeMovieWorks.length > 0 && (
+                  <SingleRowCarousel
+                    title="الأفلام"
+                    actionLabel="عرض الكل"
+                    onAction={() => {
+                      setCurrentTab('movies');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    isLightMode={Boolean(siteStyleMeta.isLight)}
+                  >
+                    {homeMovieWorks.slice(0, 18).map((movie) => (
+                      <div
+                        key={movie.id}
+                        className="w-[36vw] max-w-[155px] sm:w-[165px] lg:w-[180px] shrink-0 snap-start"
+                      >
+                        <DubSeriesCard
+                          series={movie}
+                          onSelectSeries={(s) => setSelectedDubForDetail(s)}
+                          onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
+                        />
+                      </div>
+                    ))}
+                  </SingleRowCarousel>
+                )}
+
+                {/* Single-Row Carousel: الأنمي */}
+                {allAnimeWorks.length > 0 && (
+                  <SingleRowCarousel
+                    title="الأنمي"
+                    actionLabel="عرض الكل"
+                    onAction={() => {
+                      setCurrentTab('anime');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    isLightMode={Boolean(siteStyleMeta.isLight)}
+                  >
+                    {allAnimeWorks.slice(0, 18).map((anime) => (
+                      <div
+                        key={anime.id}
+                        className="w-[36vw] max-w-[155px] sm:w-[165px] lg:w-[180px] shrink-0 snap-start"
+                      >
+                        <DubSeriesCard
+                          series={anime}
+                          onSelectSeries={(s) => setSelectedDubForDetail(s)}
+                          onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
+                        />
+                      </div>
+                    ))}
+                  </SingleRowCarousel>
+                )}
+
+                {/* Single-Row Carousel: الأنميشن والكرتون */}
+                {allDubbedWorks.length > 0 && (
+                  <SingleRowCarousel
+                    title="الأنميشن والكرتون"
+                    actionLabel="عرض الكل"
+                    onAction={() => {
+                      setCurrentTab('dubbed');
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    isLightMode={Boolean(siteStyleMeta.isLight)}
+                  >
+                    {allDubbedWorks.slice(0, 18).map((series) => (
+                      <div
+                        key={series.id}
+                        className="w-[36vw] max-w-[155px] sm:w-[165px] lg:w-[180px] shrink-0 snap-start"
+                      >
+                        <DubSeriesCard
+                          series={series}
+                          onSelectSeries={(s) => setSelectedDubForDetail(s)}
+                          onQuickPlay={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
+                        />
+                      </div>
+                    ))}
+                  </SingleRowCarousel>
+                )}
+
+                {/* Single-Row Carousel: الكوميكس */}
+                <SingleRowCarousel
+                  title="الكوميكس"
+                  actionLabel="عرض الكل"
+                  onAction={() => {
                     setCurrentTab('comics');
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
-                  className={`glass-pill glass-pill-hover px-3.5 py-1 rounded-full text-xs sm:text-sm font-bold flex items-center gap-0.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    siteStyleMeta.isLight ? 'text-neutral-800' : 'text-white'
-                  }`}
+                  isLightMode={Boolean(siteStyleMeta.isLight)}
                 >
-                  <span>عرض الكل</span>
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-              </div>
+                  {COMICS_DATA.map((comic) => (
+                    <div
+                      key={comic.id}
+                      className="w-[36vw] max-w-[155px] sm:w-[165px] lg:w-[180px] shrink-0 snap-start"
+                    >
+                      <ComicCard
+                        comic={comic}
+                        onSelect={(c) => setSelectedComicForDetail(c)}
+                        onQuickRead={(c) =>
+                          setActiveReadingSession({ comic: c, chapter: c.chapters[0] })
+                        }
+                      />
+                    </div>
+                  ))}
+                </SingleRowCarousel>
 
-              <div className="flex sm:grid sm:grid-cols-4 md:grid-cols-5 xl:grid-cols-6 gap-2 sm:gap-3 overflow-x-auto sm:overflow-visible no-scrollbar snap-x snap-mandatory pb-1">
-                {COMICS_DATA.map((comic) => (
-                  <div
-                    key={comic.id}
-                    className="w-[31vw] max-w-[130px] sm:w-auto sm:max-w-none shrink-0 snap-start"
-                  >
-                    <ComicCard
-                      comic={comic}
-                      onSelect={(c) => setSelectedComicForDetail(c)}
-                      onQuickRead={(c) =>
-                        setActiveReadingSession({ comic: c, chapter: c.chapters[0] })
-                      }
-                    />
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            {/* Interactive 3D Browse Entry */}
-            <div className="lg:pr-14">
-              <BrowseShowcaseSection
-                mediaWorks={allEffectiveMedia}
-                comics={COMICS_DATA}
-                onSelectMedia={(s) => setSelectedDubForDetail(s)}
-                onPlayMedia={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
-                onSelectComic={(c) => setSelectedComicForDetail(c)}
-                onReadComic={(c) =>
-                  setActiveReadingSession({ comic: c, chapter: c.chapters[0] })
-                }
-              />
-            </div>
+                {/* Interactive 3D Browse Entry (preserved for non-Apple-TV styles) */}
+                <div className="lg:pr-14">
+                  <BrowseShowcaseSection
+                    mediaWorks={allEffectiveMedia}
+                    comics={COMICS_DATA}
+                    onSelectMedia={(s) => setSelectedDubForDetail(s)}
+                    onPlayMedia={(ep, s) => setActiveVideoSession({ episode: ep, series: s })}
+                    onSelectComic={(c) => setSelectedComicForDetail(c)}
+                    onReadComic={(c) =>
+                      setActiveReadingSession({ comic: c, chapter: c.chapters[0] })
+                    }
+                  />
+                </div>
+              </>
+            )}
 
             {/* Global Search & Genre Explorer */}
             <section className="max-w-[1380px] mx-auto px-3.5 sm:px-6 lg:pr-20 lg:pl-8">
@@ -1625,6 +2107,7 @@ export default function App() {
           }
           onClose={() => setActiveVideoSession(null)}
           onOpenAdmin={isOwnerAdmin ? () => setIsAdminOpen(true) : undefined}
+          isOwnerAdmin={isOwnerAdmin}
           watchPartyCode={activeWatchPartyCode}
           onWatchPartyCodeChange={setActiveWatchPartyCode}
           onOpenJoinWatchParty={() => {
@@ -1694,6 +2177,9 @@ export default function App() {
         currentStyleId={siteStyleId}
         onSelectStyle={(next) => setSiteStyleId(next)}
         onClose={() => setIsStyleModalOpen(false)}
+        isOwnerAdmin={isOwnerAdmin}
+        initialTab={styleModalInitialTab}
+        focusProviderId={styleModalFocusProviderId}
         sampleCovers={allEffectiveMedia
           .slice(0, 4)
           .map((w) => w.coverImage || w.bannerImage)
@@ -1728,7 +2214,9 @@ export default function App() {
       {/* Favorites Modal (Opened from Floating Rail Bookmark Icon / Menu) */}
       {isFavoritesOpen && (
         <div
-          className="fixed inset-0 z-[110] bg-[#1e4a9a]/40 backdrop-blur-xl flex items-center justify-center p-4"
+          className={`fixed inset-0 z-[110] backdrop-blur-xl flex items-center justify-center p-4 ${
+            isAppleTvMode ? 'bg-black/42' : 'bg-[#1e4a9a]/40'
+          }`}
           dir="rtl"
           onClick={() => setIsFavoritesOpen(false)}
         >

@@ -1,7 +1,14 @@
 import { useEffect, useState } from 'react';
 import { doc, getDoc, serverTimestamp, setDoc, Timestamp, updateDoc } from 'firebase/firestore';
 import bundledSiteSettings from '../data/savedSiteSettings.json';
-import { auth, db, isFirestoreOfflineError, isVerifiedAdminUser } from '../firebase.ts';
+import {
+  auth,
+  db,
+  isFirestoreOfflineError,
+  isVerifiedAdminUser,
+  verifyServerAdminSession,
+} from '../firebase.ts';
+import { saveGlobalUnifiedWallpaper } from './globalWallpapers.ts';
 
 export const MIN_WALLPAPER_BRIGHTNESS = 20;
 export const MAX_WALLPAPER_BRIGHTNESS = 100;
@@ -371,8 +378,13 @@ export async function saveGlobalWallpaperBrightness(
   rawBrightness: number
 ): Promise<SaveBrightnessResult> {
   const user = auth.currentUser;
-  if (!user || !isVerifiedAdminUser(user)) {
-    throw new Error('يجب تسجيل الدخول بحساب مالك الموقع لتعديل سطوع الخلفية وتعميمه.');
+  if (!user) {
+    throw new Error('يجب تسجيل الدخول بحساب مشرف لتعديل سطوع الخلفية وتعميمه.');
+  }
+  let okAdmin = isVerifiedAdminUser(user);
+  if (!okAdmin) okAdmin = await verifyServerAdminSession(user);
+  if (!okAdmin) {
+    throw new Error('يجب تسجيل الدخول بحساب مشرف لتعديل سطوع الخلفية وتعميمه.');
   }
 
   const safeBrightness = clampWallpaperBrightness(rawBrightness);
@@ -479,8 +491,13 @@ export async function saveGlobalWallpaperSetting(
   payload: SaveGlobalWallpaperPayload
 ): Promise<SaveGlobalWallpaperResult> {
   const user = auth.currentUser;
-  if (!user || !isVerifiedAdminUser(user)) {
-    throw new Error('يجب تسجيل الدخول بحساب مالك الموقع لتغيير خلفية الموقع العامة.');
+  if (!user) {
+    throw new Error('يجب تسجيل الدخول بحساب مشرف لتغيير خلفية الموقع العامة.');
+  }
+  let okAdmin = isVerifiedAdminUser(user);
+  if (!okAdmin) okAdmin = await verifyServerAdminSession(user);
+  if (!okAdmin) {
+    throw new Error('يجب تسجيل الدخول بحساب مشرف لتغيير خلفية الموقع العامة.');
   }
 
   const prev = getSavedGlobalWallpaperState();
@@ -520,6 +537,26 @@ export async function saveGlobalWallpaperSetting(
 
   writeLocalGlobalWallpaperState(nextState);
   emitGlobalWallpaperChanged(nextState);
+
+  // Mirror to Firestore /siteSettings/globalWallpapers so all clients receive the unified wallpaper live
+  try {
+    if (payload.mode === 'reset') {
+      await saveGlobalUnifiedWallpaper({ mode: 'reset' });
+    } else if (payload.mode === 'clarity-only') {
+      await saveGlobalUnifiedWallpaper({
+        mode: 'clarity-only',
+        clarityBoost: nextState.wallpaperClarityBoost,
+      });
+    } else if (nextState.wallpaperUrl) {
+      await saveGlobalUnifiedWallpaper({
+        mode: 'url',
+        url: nextState.wallpaperUrl,
+        clarityBoost: nextState.wallpaperClarityBoost,
+      });
+    }
+  } catch {
+    // Non-fatal: server mirror already updated
+  }
 
   const message =
     payload.mode === 'reset'

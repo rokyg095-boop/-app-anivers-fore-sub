@@ -5,6 +5,20 @@
   --aniverse-bg-image: none;
   --aniverse-bg-filter: none;
   --aniverse-bg-dim-opacity: 0;
+  --aniverse-bg-gradient: radial-gradient(
+      circle at 20% 0%,
+      rgba(255, 255, 255, 0.06) 0%,
+      transparent 48%
+    ),
+    radial-gradient(
+      circle at 85% 95%,
+      rgba(255, 255, 255, 0.04) 0%,
+      transparent 45%
+    ),
+    linear-gradient(180deg, #0b0b0f 0%, #07070a 52%, #050508 100%);
+}
+
+html[data-site-style="cinema-aura"] {
   --aniverse-bg-gradient: linear-gradient(
     145deg,
     #1b4692 0%,
@@ -21,7 +35,7 @@
   #root {
     direction: rtl;
     max-width: 100%;
-    overflow-x: hidden;
+    overflow-x: clip;
     min-height: 100%;
     background: var(--aniverse-bg-gradient);
     background-attachment: fixed;
@@ -54,7 +68,7 @@
 
 /* Separate brightness control veil above background so underlying image pixels remain untouched */
 .aniverse-global-bg-dimmer {
-  background-color: rgba(6, 16, 42, var(--aniverse-bg-dim-opacity));
+  background-color: rgba(5, 5, 8, var(--aniverse-bg-dim-opacity));
 }
 
 /* Unified Cinematic Sky-Blue Frosted Glass Design Tokens */
@@ -199,3 +213,179 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.80);
 }
+
+/* =========================================================================
+   Apple TV Adaptive Glass Mode (data-site-style="apple-tv-glass")
+   Neutral obsidian backdrop, zero fixed blue, adaptive bg-white/5 frosted
+   surfaces, and configurable edge glass ambient rim.
+   ========================================================================= */
+:root {
+  --aniverse-edge-glass-opacity: 0.75;
+}
+
+html[data-site-style="apple-tv-glass"],
+html[data-site-style="apple-tv-glass"] body,
+html[data-site-style="apple-tv-glass"] #root,
+[data-site-style="apple-tv-glass"] {
+  --aniverse-bg-gradient: radial-gradient(
+      circle at 20% 0%,
+      rgba(255, 255, 255, 0.06) 0%,
+      transparent 48%
+    ),
+    radial-gradient(
+      circle at 85% 95%,
+      rgba(255, 255, 255, 0.04) 0%,
+      transparent 45%
+    ),
+    linear-gradient(180deg, #0b0b0f 0%, #07070a 52%, #050508 100%);
+  background: var(--aniverse-bg-gradient);
+  background-color: #07070a;
+  overflow-x: clip;
+  overflow-y: visible;
+}
+
+[data-site-style="apple-tv-glass"] .aniverse-global-bg-dimmer {
+  background-color: rgba(5, 5, 8, var(--aniverse-bg-dim-opacity));
+}
+
+[data-site-style="apple-tv-glass"] .glass-window,
+[data-site-style="apple-tv-glass"] .glass-indigo-panel,
+[data-site-style="apple-tv-glass"] .glass-azure-panel,
+[data-site-style="apple-tv-glass"] .glass-card-surface {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(20px) saturate(145%);
+  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  box-shadow:
+    0 14px 40px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, calc(0.24 * var(--aniverse-edge-glass-opacity, 0.75)));
+}
+
+[data-site-style="apple-tv-glass"] .glass-pill {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(16px) saturate(140%);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+}
+
+[data-site-style="apple-tv-glass"] .glass-pill-hover:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.32);
+}
+
+[data-site-style="apple-tv-glass"] .glass-rail {
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, calc(0.2 * (0.45 + 0.55 * var(--aniverse-edge-glass-opacity, 0.75))));
+  backdrop-filter: blur(24px) saturate(155%);
+  -webkit-backdrop-filter: blur(24px) saturate(155%);
+  box-shadow:
+    0 12px 36px rgba(0, 0, 0, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, calc(0.3 * var(--aniverse-edge-glass-opacity, 0.75))),
+    inset 0 -1px 0 rgba(255, 255, 255, calc(0.08 * var(--aniverse-edge-glass-opacity, 0.75)));
+}
+
+[data-site-style="apple-tv-glass"] .glass-modal-panel {
+  background: rgba(14, 14, 18, 0.36);
+  border: 1px solid rgba(255, 255, 255, calc(0.22 * (0.4 + 0.6 * var(--aniverse-edge-glass-opacity, 0.75))));
+  backdrop-filter: blur(28px) saturate(160%);
+  -webkit-backdrop-filter: blur(28px) saturate(160%);
+  box-shadow:
+    0 28px 90px rgba(0, 0, 0, 0.52),
+    inset 0 1px 0 rgba(255, 255, 255, calc(0.24 * var(--aniverse-edge-glass-opacity, 0.75)));
+}
+
+/* Adaptive ambient rim overlay using mask-composite */
+html[data-site-style="apple-tv-glass"] .adaptive-edge-rim:not(.fixed):not(.absolute):not(.sticky) {
+  position: relative;
+}
+
+html[data-site-style="apple-tv-glass"] .adaptive-edge-rim::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  opacity: var(--aniverse-edge-glass-opacity, 0.75);
+  background: linear-gradient(
+    140deg,
+    rgba(255, 255, 255, 0.42) 0%,
+    rgba(255, 255, 255, 0.08) 38%,
+    rgba(255, 255, 255, 0.03) 62%,
+    rgba(255, 255, 255, 0.24) 100%
+  );
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+}
+
+/* Soft edge mask for horizontal carousels in Apple TV mode */
+[data-site-style="apple-tv-glass"] .apple-tv-edge-scroll {
+  -webkit-mask-image: linear-gradient(to left, transparent 0%, #000 4%, #000 96%, transparent 100%);
+  mask-image: linear-gradient(to left, transparent 0%, #000 4%, #000 96%, transparent 100%);
+}
+
+[data-site-style="apple-tv-glass"] ::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.04);
+}
+[data-site-style="apple-tv-glass"] ::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+}
+[data-site-style="apple-tv-glass"] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.42);
+}
+
+@keyframes appleTvHeroReveal {
+  0% {
+    opacity: 0;
+    filter: blur(12px);
+    transform: scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    filter: blur(0px);
+    transform: scale(1);
+  }
+}
+
+.apple-tv-hero-reveal {
+  animation: appleTvHeroReveal 550ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes aniversePosterMarqueeLeft {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+@keyframes aniversePosterMarqueeRight {
+  0% {
+    transform: translate3d(-50%, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.aniverse-marquee-left {
+  animation: aniversePosterMarqueeLeft var(--marquee-duration, 78s) linear infinite;
+  will-change: transform;
+}
+
+.aniverse-marquee-right {
+  animation: aniversePosterMarqueeRight var(--marquee-duration, 86s) linear infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .apple-tv-hero-reveal,
+  .aniverse-marquee-left,
+  .aniverse-marquee-right {
+    animation: none;
+  }
+}
+

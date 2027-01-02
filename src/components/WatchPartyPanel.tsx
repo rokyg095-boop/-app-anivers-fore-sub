@@ -17,6 +17,7 @@ import {
 import {
   buildWatchPartyShareUrl,
   formatTimestampMMSS,
+  isWatchPartySyncSignal,
   parseTimestampMMSS,
   sendWatchPartyMessage,
   WatchPartyMessage,
@@ -33,6 +34,8 @@ interface WatchPartyPanelProps {
   activeEngine: WatchPartyServerEngine;
   localCurrentTime: number;
   currentEpisodeId: string;
+  waitingParticipantNames?: string[];
+  isLocalOffline?: boolean;
   onBroadcastManualTime: (seconds: number, label: string) => Promise<void>;
   onOpenSameEpisode: () => void;
   onLeaveRoom: () => void;
@@ -47,6 +50,8 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
   activeEngine,
   localCurrentTime,
   currentEpisodeId,
+  waitingParticipantNames = [],
+  isLocalOffline = false,
   onBroadcastManualTime,
   onOpenSameEpisode,
   onLeaveRoom,
@@ -65,10 +70,11 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
   const [chatText, setChatText] = useState<string>('');
   const [chatSending, setChatSending] = useState<boolean>(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const visibleMessages = messages.filter((m) => !isWatchPartySyncSignal(m.text));
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages.length]);
+  }, [visibleMessages.length]);
 
   const copyText = async (value: string, setter: (v: boolean) => void) => {
     try {
@@ -199,6 +205,18 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Waiting / Reconnecting Sync Banner */}
+      {(isLocalOffline || waitingParticipantNames.length > 0) && (
+        <div className="rounded-2xl bg-amber-500/20 border border-amber-300/40 px-3.5 py-2.5 flex items-center gap-2 text-xs text-amber-50">
+          <RefreshCw className="w-4 h-4 text-amber-200 animate-spin shrink-0" />
+          <span>
+            {isLocalOffline
+              ? 'انقطع الاتصال بالإنترنت — تم إيقاف العرض مؤقتاً حتى تعود المزامنة.'
+              : `تم إيقاف العرض مؤقتاً في انتظار مزامنة: ${waitingParticipantNames.join('، ')}`}
+          </span>
+        </div>
+      )}
 
       {/* Sync Mode Status Card */}
       {isIframeEngine ? (
@@ -378,12 +396,12 @@ export const WatchPartyPanel: React.FC<WatchPartyPanelProps> = ({
           </div>
 
           <div className="flex-1 min-h-[140px] max-h-48 overflow-y-auto space-y-1.5 px-1">
-            {messages.length === 0 ? (
+            {visibleMessages.length === 0 ? (
               <div className="text-[11px] text-sky-100/75 py-6 text-center">
                 لا توجد رسائل بعد. ابدأ الدردشة مع أصدقائك أثناء المشاهدة!
               </div>
             ) : (
-              messages.map((m) =>
+              visibleMessages.map((m) =>
                 m.kind === 'system' ? (
                   <div
                     key={m.messageId}

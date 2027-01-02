@@ -4,20 +4,14 @@ import { DubSeries, DubEpisode } from '../data/mockData.ts';
 import { SOURCES_UPDATED_EVENT } from '../utils/videoSource';
 import { isEpisodeAvailableForWatch } from '../config/nexstream';
 import { useFavorites } from '../utils/favorites';
+import { useSiteStyle } from '../utils/siteStyle.ts';
+import { useSeriesSeasonBadge } from '../utils/seriesSeasonBadge.ts';
 
 interface DubSeriesCardProps {
   series: DubSeries;
   onSelectSeries: (series: DubSeries) => void;
   onQuickPlay: (episode: DubEpisode, series: DubSeries) => void;
   variant?: 'poster' | 'wide';
-}
-
-function formatSeasonEpisodeBadge(series: DubSeries): string {
-  if (series.category === 'movie') return 'فيلم كامل';
-  const sCount = series.seasons?.length || 1;
-  const eCount = series.episodesCount || series.episodes?.length || 0;
-  const sLabel = sCount === 1 ? 'موسم' : 'مواسم';
-  return eCount > 0 ? `${sCount} ${sLabel} · ${eCount} حلقة` : `${sCount} ${sLabel}`;
 }
 
 export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
@@ -29,6 +23,8 @@ export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
   const [, setVersionTick] = useState(0);
   const [imgFailed, setImgFailed] = useState(false);
   const { isFavorite, toggleFavorite } = useFavorites();
+  const [siteStyleId] = useSiteStyle();
+  const isAppleTvMode = siteStyleId === 'apple-tv-glass';
 
   useEffect(() => {
     const onUpdate = () => setVersionTick((v) => v + 1);
@@ -56,7 +52,7 @@ export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
   );
 
   const favorited = isFavorite(series.id);
-  const badgeText = formatSeasonEpisodeBadge(series);
+  const { text: badgeText, isLoading: isBadgeLoading } = useSeriesSeasonBadge(series);
 
   // COMPACT WIDE CARD (Matches Reference Recommendation Card)
   if (variant === 'wide') {
@@ -64,7 +60,11 @@ export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
     return (
       <div
         onClick={() => onSelectSeries(series)}
-        className="group relative aspect-[16/9] w-full rounded-[20px] overflow-hidden bg-white/20 border border-white/45 hover:border-white shadow-[0_10px_26px_rgba(20,52,120,0.20)] cursor-pointer transition-all duration-200 hover:-translate-y-0.5"
+        className={`group relative aspect-[16/9] w-full rounded-[20px] overflow-hidden border cursor-pointer transition-all duration-200 hover:-translate-y-0.5 ${
+          isAppleTvMode
+            ? 'bg-white/5 backdrop-blur-md border-white/15 hover:border-white/40 shadow-[0_12px_30px_rgba(0,0,0,0.42)] adaptive-edge-rim'
+            : 'bg-white/20 border-white/45 hover:border-white shadow-[0_10px_26px_rgba(20,52,120,0.20)]'
+        }`}
       >
         {wideSrc && !imgFailed ? (
           <img
@@ -76,14 +76,24 @@ export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
             referrerPolicy="no-referrer"
           />
         ) : (
-          <div className="w-full h-full bg-[#4a8ce0]/45 flex items-center justify-center">
+          <div
+            className={`w-full h-full flex items-center justify-center ${
+              isAppleTvMode ? 'bg-white/5' : 'bg-[#4a8ce0]/45'
+            }`}
+          >
             <Film className="w-7 h-7 text-white/70" />
           </div>
         )}
 
-        <div className="absolute inset-0 bg-gradient-to-t from-[#162d6b]/80 via-[#1d3b8a]/15 to-transparent" />
+        <div
+          className={`absolute inset-0 bg-gradient-to-t ${
+            isAppleTvMode
+              ? 'from-black/85 via-black/20 to-transparent'
+              : 'from-[#162d6b]/80 via-[#1d3b8a]/15 to-transparent'
+          }`}
+        />
 
-        {/* Signature Crisp White Circle + Cobalt Blue Heart */}
+        {/* Favorite Button */}
         <button
           type="button"
           onClick={(e) => {
@@ -91,11 +101,19 @@ export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
             toggleFavorite(series.id);
           }}
           aria-label={favorited ? 'إزالة من المفضلة' : 'أضف إلى المفضلة'}
-          className="absolute top-2.5 right-2.5 w-7 h-7 rounded-full bg-white shadow-sm flex items-center justify-center transition-transform hover:scale-105 cursor-pointer"
+          className={`absolute top-2.5 right-2.5 w-7 h-7 rounded-full shadow-sm flex items-center justify-center transition-transform hover:scale-105 cursor-pointer ${
+            isAppleTvMode
+              ? 'bg-black/45 backdrop-blur-md border border-white/20'
+              : 'bg-white'
+          }`}
         >
           <Heart
-            className={`w-3.5 h-3.5 text-[#305cc2] ${
-              favorited ? 'fill-[#305cc2]' : 'fill-[#305cc2]/30'
+            className={`w-3.5 h-3.5 ${
+              isAppleTvMode
+                ? favorited
+                  ? 'text-white fill-white'
+                  : 'text-white/85'
+                : `text-[#305cc2] ${favorited ? 'fill-[#305cc2]' : 'fill-[#305cc2]/30'}`
             }`}
           />
         </button>
@@ -105,7 +123,9 @@ export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
             <div className="flex items-center gap-1 text-[10px] font-semibold text-white/95 tabular-nums">
               <span className="text-amber-200 font-bold shrink-0">★ {series.rating}</span>
               <span aria-hidden="true" className="text-white/60 shrink-0">·</span>
-              <span className="whitespace-nowrap shrink-0">{badgeText}</span>
+              <span className={`whitespace-nowrap shrink-0 ${isBadgeLoading ? 'animate-pulse text-white/70' : ''}`}>
+                {badgeText}
+              </span>
             </div>
             <h3 className="text-xs font-extrabold text-white leading-tight line-clamp-1 drop-shadow-sm">
               {series.title}
@@ -123,21 +143,31 @@ export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
               }
             }}
             aria-label={`تشغيل ${series.title}`}
-            className="w-7 h-7 rounded-full bg-white hover:bg-blue-50 text-[#2e58b8] shadow-sm flex items-center justify-center shrink-0 transition-transform active:scale-95 cursor-pointer"
+            className={`w-7 h-7 rounded-full bg-white shadow-sm flex items-center justify-center shrink-0 transition-transform active:scale-95 cursor-pointer ${
+              isAppleTvMode ? 'hover:bg-white/90 text-neutral-950' : 'hover:bg-blue-50 text-[#2e58b8]'
+            }`}
           >
-            <Play className="w-3 h-3 fill-[#2e58b8] translate-x-[0.5px]" />
+            <Play
+              className={`w-3 h-3 translate-x-[0.5px] ${
+                isAppleTvMode ? 'fill-neutral-950 text-neutral-950' : 'fill-[#2e58b8] text-[#2e58b8]'
+              }`}
+            />
           </button>
         </div>
       </div>
     );
   }
 
-  // COMPACT PORTRAIT CARD (Exact Match to Reference "Favorite Character" Card!)
+  // COMPACT PORTRAIT CARD
   const posterSrc = series.coverImage || series.bannerImage;
   return (
     <div
       onClick={() => onSelectSeries(series)}
-      className="group relative aspect-[3/4] w-full rounded-[20px] overflow-hidden bg-white/20 border border-white/45 hover:border-white shadow-[0_10px_24px_rgba(20,52,120,0.22)] cursor-pointer transition-all duration-200 hover:-translate-y-0.5"
+      className={`group relative aspect-[3/4] w-full rounded-[20px] overflow-hidden border cursor-pointer transition-all duration-200 hover:-translate-y-0.5 ${
+        isAppleTvMode
+          ? 'bg-white/5 backdrop-blur-md border-white/15 hover:border-white/40 shadow-[0_12px_28px_rgba(0,0,0,0.42)] adaptive-edge-rim'
+          : 'bg-white/20 border-white/45 hover:border-white shadow-[0_10px_24px_rgba(20,52,120,0.22)]'
+      }`}
     >
       {posterSrc && !imgFailed ? (
         <img
@@ -149,15 +179,25 @@ export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
           referrerPolicy="no-referrer"
         />
       ) : (
-        <div className="w-full h-full bg-[#4a8ce0]/45 flex items-center justify-center">
+        <div
+          className={`w-full h-full flex items-center justify-center ${
+            isAppleTvMode ? 'bg-white/5' : 'bg-[#4a8ce0]/45'
+          }`}
+        >
           <Film className="w-7 h-7 text-white/70" />
         </div>
       )}
 
-      {/* Clean light-bottom cobalt scrim so character/poster artwork stays radiant */}
-      <div className="absolute inset-0 bg-gradient-to-t from-[#162b63]/86 via-[#162b63]/16 to-transparent" />
+      {/* Adaptive bottom contrast scrim */}
+      <div
+        className={`absolute inset-0 bg-gradient-to-t ${
+          isAppleTvMode
+            ? 'from-black/88 via-black/18 to-transparent'
+            : 'from-[#162b63]/86 via-[#162b63]/16 to-transparent'
+        }`}
+      />
 
-      {/* Signature Reference Badge: Crisp White Circle + Cobalt Blue Heart */}
+      {/* Favorite Button */}
       <button
         type="button"
         onClick={(e) => {
@@ -165,11 +205,19 @@ export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
           toggleFavorite(series.id);
         }}
         aria-label={favorited ? 'إزالة من المفضلة' : 'أضف إلى المفضلة'}
-        className="absolute top-2 right-2 w-7 h-7 rounded-full bg-white shadow-sm flex items-center justify-center transition-transform hover:scale-105 cursor-pointer"
+        className={`absolute top-2 right-2 w-7 h-7 rounded-full shadow-sm flex items-center justify-center transition-transform hover:scale-105 cursor-pointer ${
+          isAppleTvMode
+            ? 'bg-black/45 backdrop-blur-md border border-white/20'
+            : 'bg-white'
+        }`}
       >
         <Heart
-          className={`w-3.5 h-3.5 text-[#305cc2] ${
-            favorited ? 'fill-[#305cc2]' : 'fill-[#305cc2]/30'
+          className={`w-3.5 h-3.5 ${
+            isAppleTvMode
+              ? favorited
+                ? 'text-white fill-white'
+                : 'text-white/85'
+              : `text-[#305cc2] ${favorited ? 'fill-[#305cc2]' : 'fill-[#305cc2]/30'}`
           }`}
         />
       </button>
@@ -181,7 +229,9 @@ export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
             {series.title}
           </h3>
           <div className="text-[9px] sm:text-[10px] font-semibold text-white/90 whitespace-nowrap shrink-0 tabular-nums overflow-hidden text-ellipsis">
-            <span className="whitespace-nowrap shrink-0">{badgeText}</span>
+            <span className={`whitespace-nowrap shrink-0 ${isBadgeLoading ? 'animate-pulse text-white/70' : ''}`}>
+              {badgeText}
+            </span>
           </div>
         </div>
 
@@ -196,9 +246,15 @@ export const DubSeriesCard: React.FC<DubSeriesCardProps> = ({
             }
           }}
           aria-label={`تشغيل ${series.title}`}
-          className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-white hover:bg-blue-50 text-[#2e58b8] shadow-sm flex items-center justify-center shrink-0 transition-transform active:scale-95 cursor-pointer"
+          className={`w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-white shadow-sm flex items-center justify-center shrink-0 transition-transform active:scale-95 cursor-pointer ${
+            isAppleTvMode ? 'hover:bg-white/90 text-neutral-950' : 'hover:bg-blue-50 text-[#2e58b8]'
+          }`}
         >
-          <Play className="w-2.5 h-2.5 sm:w-3 sm:h-3 fill-[#2e58b8] translate-x-[0.5px]" />
+          <Play
+            className={`w-2.5 h-2.5 sm:w-3 sm:h-3 translate-x-[0.5px] ${
+              isAppleTvMode ? 'fill-neutral-950 text-neutral-950' : 'fill-[#2e58b8] text-[#2e58b8]'
+            }`}
+          />
         </button>
       </div>
     </div>

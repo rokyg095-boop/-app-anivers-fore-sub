@@ -25,6 +25,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { DubEpisode, DubSeason, DubSeries } from '../data/mockData.ts';
+import { auth } from '../firebase.ts';
 import {
   CustomWorkCategory,
   compressImageFileToDataUrl,
@@ -1367,9 +1368,13 @@ export const AdminEpisodeListManager: React.FC<AdminEpisodeListManagerProps> = (
     });
 
     try {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
       const res = await fetch('/api/torrent-proxy/inspect', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
         body: JSON.stringify({ magnet: trimmed }),
       });
       const data = await res.json().catch(() => null);
@@ -1529,9 +1534,13 @@ export const AdminEpisodeListManager: React.FC<AdminEpisodeListManagerProps> = (
           : existingCfg?.driveLink || row.existingDriveUrl || '';
 
         try {
+          const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
           const proxyRes = await fetch('/api/torrent-proxy/sources/add', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+            },
             body: JSON.stringify({
               episodeId: row.episodeId,
               ...(driveUrlToSend ? { driveUrl: driveUrlToSend } : {}),
@@ -1584,8 +1593,10 @@ export const AdminEpisodeListManager: React.FC<AdminEpisodeListManagerProps> = (
 
     setMagnetRemovingCache(true);
     try {
+      const idToken = auth.currentUser ? await auth.currentUser.getIdToken() : '';
       const res = await fetch(`/api/torrent-proxy/remove/${encodeURIComponent(infoHash)}`, {
         method: 'DELETE',
+        headers: idToken ? { Authorization: `Bearer ${idToken}` } : undefined,
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data?.ok) {

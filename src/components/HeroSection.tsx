@@ -19,6 +19,10 @@ import {
   formatWatchTime,
 } from '../utils/watchHistory.ts';
 import { HOME_FILTERS, HomeFilterId } from './Navbar.tsx';
+import {
+  formatSeriesSeasonEpisode,
+  useSeriesSeasonBadge,
+} from '../utils/seriesSeasonBadge.ts';
 
 interface HeroSectionProps {
   featuredWorks: DubSeries[];
@@ -43,15 +47,18 @@ function getCategoryLabel(series: DubSeries): string {
   return 'كرتون';
 }
 
-function getSeasonEpisodeText(series: DubSeries): string {
-  if (series.category === 'movie') return 'فيلم كامل';
-  const seasonsCount = series.seasons?.length || 1;
-  const epCount = series.episodesCount || series.episodes?.length || 0;
-  const seasonLabel = seasonsCount === 1 ? 'موسم' : 'مواسم';
-  return epCount > 0
-    ? `${seasonsCount} ${seasonLabel} · ${epCount} حلقة`
-    : `${seasonsCount} ${seasonLabel}`;
-}
+const HeroSeasonEpisodeBadge: React.FC<{ series: DubSeries }> = ({ series }) => {
+  const badge = useSeriesSeasonBadge(series);
+  return (
+    <span
+      className={`tabular-nums whitespace-nowrap shrink-0 ${
+        badge.isLoading ? 'opacity-70 animate-pulse' : ''
+      }`}
+    >
+      {badge.text}
+    </span>
+  );
+};
 
 function getFirstPlayableEpisode(series: DubSeries): DubEpisode | undefined {
   const list =
@@ -191,7 +198,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
       historyRows.push({
         key: `pick-${w.id}`,
         title: w.title,
-        meta: getSeasonEpisodeText(w),
+        meta: formatSeriesSeasonEpisode(w),
         thumb: w.coverImage || w.bannerImage,
         progressPct: 0,
         onClick: () => (ep ? onPlayMedia(ep, w) : onSelectMedia(w)),
@@ -212,7 +219,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
 
   return (
     <section
-      className="relative w-full overflow-x-hidden pt-[62px] lg:pt-[86px] pb-2"
+      className="relative w-full overflow-x-hidden pt-[calc(3.25rem+env(safe-area-inset-top))] lg:pt-[86px] pb-2"
       onMouseEnter={() => setIsPaused(true)}
       onMouseLeave={() => setIsPaused(false)}
     >
@@ -358,6 +365,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
               {/* Primary Anime Hero Banner */}
               <div className="relative rounded-[24px] overflow-hidden border border-white/50 bg-[#4888d8] min-h-[305px] sm:min-h-[345px] lg:min-h-[360px] flex flex-col justify-end shadow-[0_14px_40px_rgba(20,52,120,0.22)]">
                 <img
+                  key={`hero-banner-${activeWork.id}`}
                   src={heroArtSrc}
                   alt={activeWork.title}
                   className="absolute inset-0 w-full h-full object-cover object-center transition-all duration-700"
@@ -484,9 +492,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
                         ★ {activeWork.rating}
                       </span>
                       <span aria-hidden="true" className="text-white/55">·</span>
-                      <span className="tabular-nums whitespace-nowrap shrink-0">
-                        {getSeasonEpisodeText(activeWork)}
-                      </span>
+                      <HeroSeasonEpisodeBadge series={activeWork} />
                     </div>
 
                     {/* Concise Synopsis */}
@@ -592,7 +598,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
                                 {work.title}
                               </h3>
                               <span className="block text-[10px] font-semibold text-white/90 whitespace-nowrap shrink-0 overflow-hidden text-ellipsis">
-                                {getCategoryLabel(work)} · {getSeasonEpisodeText(work)}
+                                {getCategoryLabel(work)} · <HeroSeasonEpisodeBadge series={work} />
                               </span>
                             </div>
 
@@ -655,7 +661,7 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
                           {item.title}
                         </div>
                         <div className="text-[9px] text-white/90 tabular-nums whitespace-nowrap shrink-0">
-                          {getSeasonEpisodeText(item)}
+                          <HeroSeasonEpisodeBadge series={item} />
                         </div>
                       </div>
                       <button

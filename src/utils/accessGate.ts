@@ -17,9 +17,10 @@ import {
 export const ACCESS_GATE_STORAGE_KEY = 'aniverse_access_unlock_v1';
 export const ACCESS_GATE_UPDATED_EVENT = 'aniverse-access-gate-updated';
 
-// SHA-256 hex digest of default initial invite code
-const DEFAULT_PASSCODE_HASH =
-  '73a2af8864fc500fa49048bf3003776c19938f360e56bd03663866fb3087884a';
+// No hardcoded passcode hash in client bundle; configured strictly via Firestore/admin panel.
+const DEFAULT_PASSCODE_HASH = '';
+const ACCESS_GATE_CACHE_TTL_MS = 10 * 60 * 1000;
+let cachedGateConfig: { config: AccessGateConfig; fetchedAt: number } | null = null;
 
 export interface AccessGateConfig {
   enabled: boolean;
@@ -52,13 +53,20 @@ export function getDefaultAccessGateConfig(): AccessGateConfig {
  * during normal visitor sign-in so quota errors can never block regular users.
  */
 export async function fetchAccessGateConfig(
-  options: { checkCloud?: boolean } = {}
+  options: { checkCloud?: boolean; forceRefresh?: boolean } = {}
 ): Promise<AccessGateConfig> {
   if (!options.checkCloud) {
     return getDefaultAccessGateConfig();
   }
+  if (
+    !options.forceRefresh &&
+    cachedGateConfig &&
+    Date.now() - cachedGateConfig.fetchedAt < ACCESS_GATE_CACHE_TTL_MS
+  ) {
+    return cachedGateConfig.config;
+  }
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
-    return getDefaultAccessGateConfig();
+    return cachedGateConfig?.config || getDefaultAccessGateConfig();
   }
   const ref = doc(db, 'siteSettings', 'accessGate');
   let timerId: ReturnType<typeof setTimeout> | undefined;
@@ -71,7 +79,9 @@ export async function fetchAccessGateConfig(
     ]);
     if (timerId) clearTimeout(timerId);
     if (!snap || !snap.exists()) {
-      return getDefaultAccessGateConfig();
+      const def = getDefaultAccessGateConfig();
+      cachedGateConfig = { config: def, fetchedAt: Date.now() };
+      return def;
     }
     const data = snap.data() as Record<string, unknown>;
     const enabled = typeof data.enabled === 'boolean' ? data.enabled : false;
@@ -84,12 +94,14 @@ export async function fetchAccessGateConfig(
         ? Math.floor(data.gateVersion)
         : 1;
 
-    return {
+    const resolved: AccessGateConfig = {
       enabled,
       passcodeHash,
       gateVersion,
       source: 'cloud',
     };
+    cachedGateConfig = { config: resolved, fetchedAt: Date.now() };
+    return resolved;
   } catch (error) {
     if (timerId) clearTimeout(timerId);
     if (isFirestoreOfflineError(error)) {
@@ -97,7 +109,7 @@ export async function fetchAccessGateConfig(
     } else {
       console.warn('Access gate cloud read skipped (users are not blocked):', error);
     }
-    return getDefaultAccessGateConfig();
+    return cachedGateConfig?.config || getDefaultAccessGateConfig();
   }
 }
 
@@ -130,6 +142,7 @@ export async function verifyAndUnlockPasscode(
   const trimmed = inputCode.trim();
   if (!trimmed) return false;
 
+  if (!config.passcodeHash) return false;
   const enteredHash = await hashPasscode(trimmed);
   if (enteredHash !== config.passcodeHash) {
     return false;
@@ -232,6 +245,7 @@ export async function saveAccessGateSettings(params: {
     gateVersion: nextVersion,
     source: 'cloud',
   };
+  cachedGateConfig = { config: updatedConfig, fetchedAt: Date.now() };
 
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(ACCESS_GATE_UPDATED_EVENT, { detail: updatedConfig }));

@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
+import { useSiteStyle } from '../utils/siteStyle.ts';
 
 export type NavTabType = 'home' | 'anime' | 'movies' | 'tv' | 'dubbed' | 'comics';
 
@@ -146,6 +147,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   const [profileMenuOpen, setProfileMenuOpen] = useState<boolean>(false);
   const [notifOpen, setNotifOpen] = useState<boolean>(false);
   const [sectionsPopoverOpen, setSectionsPopoverOpen] = useState<boolean>(false);
+  const [siteStyleId] = useSiteStyle();
+  const isAppleTvMode = siteStyleId === 'apple-tv-glass';
   const profileRef = useRef<HTMLDivElement>(null);
   const notifRef = useRef<HTMLDivElement>(null);
   const sectionsRef = useRef<HTMLDivElement>(null);
@@ -184,22 +187,28 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   return (
     <>
-      {/* Floating Sky-Blue Frosted Glass Top Bar (Matches Reference Pill Row Inside Spatial Frame) */}
-      <header className="fixed top-0 inset-x-0 z-40 w-full pointer-events-none lg:pt-3.5 overflow-x-visible">
+      {/* Floating Frosted Glass Top Bar (Unified Compact Safe-Area Bar on Mobile, Pill Row on Desktop) */}
+      <header className="fixed top-0 inset-x-0 z-40 w-full pointer-events-none lg:pt-3.5 overflow-x-clip">
         <div className="max-w-[1380px] mx-auto px-0 lg:pr-20 lg:pl-8 pointer-events-auto">
-          <div className="flex items-center justify-between gap-2.5 lg:gap-3 px-3.5 sm:px-5 lg:px-4 h-14 lg:h-[58px] min-w-0 bg-[#569de8]/58 lg:bg-[#64a8f2]/44 border-b lg:border border-white/35 lg:border-white/45 lg:rounded-full backdrop-blur-2xl shadow-[0_10px_32px_rgba(18,52,128,0.22)]">
+          <div
+            className={`flex items-center justify-between gap-2 lg:gap-3 px-3 sm:px-4 pt-[env(safe-area-inset-top)] lg:pt-0 h-[calc(3rem+env(safe-area-inset-top))] lg:h-[58px] min-w-0 border-b lg:border lg:rounded-full backdrop-blur-2xl ${
+              isAppleTvMode
+                ? 'bg-[#0a0a0e]/82 lg:bg-white/5 border-white/12 lg:border-white/15 shadow-[0_10px_32px_rgba(0,0,0,0.35)] adaptive-edge-rim'
+                : 'bg-[#569de8]/72 lg:bg-[#64a8f2]/44 border-white/35 lg:border-white/45 shadow-[0_10px_32px_rgba(18,52,128,0.22)]'
+            }`}
+          >
             {/* START (Right in RTL): Mobile Brand | Desktop Periwinkle Search Pill */}
-            <div className="flex items-center gap-2 min-w-0 shrink-0">
+            <div className="flex items-center gap-1.5 min-w-0 shrink-0">
               <button
                 type="button"
                 onClick={() => {
                   handleChooseTab('home');
                   onSelectHomeFilter?.('all');
                 }}
-                className="flex lg:hidden items-center gap-2 text-right cursor-pointer whitespace-nowrap shrink-0"
+                className="flex lg:hidden items-center gap-1.5 text-right cursor-pointer whitespace-nowrap shrink-0"
               >
                 <BrandLogo size="sm" />
-                <span className="text-base sm:text-lg font-black tracking-tight text-white drop-shadow-sm whitespace-nowrap shrink-0">
+                <span className="text-[15px] sm:text-lg font-black tracking-tight text-white drop-shadow-sm whitespace-nowrap shrink-0">
                   AniVerse
                 </span>
               </button>
@@ -451,44 +460,44 @@ export const Navbar: React.FC<NavbarProps> = ({
                 )}
               </div>
 
-              {/* Mobile Search Pill */}
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  onOpenSearch();
-                }}
-                className="lg:hidden h-9 px-3 rounded-full glass-pill glass-pill-hover flex items-center gap-1.5 cursor-pointer transition-all whitespace-nowrap shrink-0 text-white"
-                aria-label="ابحث هنا"
-              >
-                <Search className="w-3.5 h-3.5 shrink-0" />
-                <span className="text-[11px] font-semibold">ابحث...</span>
-              </button>
+              {/* Mobile Compact Utilities (No duplicate Search/Sections — those live exclusively in bottom bar) */}
+              <div className="flex lg:hidden items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onOpenStyles();
+                  }}
+                  className="w-8 h-8 rounded-full glass-pill glass-pill-hover flex items-center justify-center text-white cursor-pointer transition-all shrink-0"
+                  aria-label="الأنماط والإعدادات"
+                  title="الأنماط والإعدادات"
+                >
+                  <Palette className="w-3.5 h-3.5 shrink-0" />
+                </button>
 
-              {/* Mobile Sections Toggle */}
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen((prev) => !prev)}
-                className={`lg:hidden h-9 px-3 rounded-full border backdrop-blur-md flex items-center justify-center gap-1.5 cursor-pointer transition-all whitespace-nowrap shrink-0 font-bold ${
-                  mobileMenuOpen
-                    ? 'bg-white text-[#2e58b8] border-white shadow-sm'
-                    : 'glass-pill glass-pill-hover text-white'
-                }`}
-                aria-label="الأقسام"
-                aria-expanded={mobileMenuOpen}
-              >
-                {mobileMenuOpen ? (
-                  <>
-                    <X className="w-3.5 h-3.5 shrink-0" />
-                    <span className="text-[11px]">إغلاق</span>
-                  </>
-                ) : (
-                  <>
-                    <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
-                    <span className="text-[11px]">الأقسام</span>
-                  </>
+                {currentUser && (
+                  <button
+                    type="button"
+                    onClick={() => setMobileMenuOpen((prev) => !prev)}
+                    className="w-8 h-8 rounded-full overflow-hidden glass-pill border border-white/25 flex items-center justify-center text-white cursor-pointer shrink-0"
+                    aria-label={currentUser.name}
+                    title={currentUser.name}
+                  >
+                    {currentUser.photoURL ? (
+                      <img
+                        src={currentUser.photoURL}
+                        alt={currentUser.name}
+                        className="w-full h-full object-cover"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <span className="text-[11px] font-black">
+                        {(currentUser.name || 'A').slice(0, 1).toUpperCase()}
+                      </span>
+                    )}
+                  </button>
                 )}
-              </button>
+              </div>
             </div>
           </div>
         </div>
@@ -632,13 +641,17 @@ export const Navbar: React.FC<NavbarProps> = ({
         </button>
       </aside>
 
-      {/* Mobile Floating Sky-Blue Frosted Glass Bottom Navigation Pill */}
+      {/* Mobile Floating Frosted Glass Bottom Navigation Pill (Single Primary Tab Bar on Mobile) */}
       <nav
         aria-label="التنقل السفلي"
         dir="rtl"
-        className="fixed bottom-3 inset-x-3.5 z-40 lg:hidden rounded-full glass-rail"
+        className={`fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] inset-x-3 z-40 lg:hidden rounded-full overflow-x-clip ${
+          isAppleTvMode
+            ? 'bg-[#0c0c10]/78 backdrop-blur-2xl border border-white/15 shadow-[0_12px_36px_rgba(0,0,0,0.52)] adaptive-edge-rim'
+            : 'glass-rail'
+        }`}
       >
-        <div className="grid grid-cols-4 items-center h-[58px] px-1.5 gap-1">
+        <div className="grid grid-cols-4 items-center h-[58px] px-1.5 gap-1 min-w-0">
           <button
             type="button"
             onClick={() => {
@@ -647,7 +660,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             }}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-full transition-all cursor-pointer ${
               currentTab === 'home' && !mobileMenuOpen
-                ? 'bg-white text-[#2e58b8] font-black shadow-sm'
+                ? isAppleTvMode
+                  ? 'bg-white/90 text-neutral-950 font-black shadow-sm'
+                  : 'bg-white text-[#2e58b8] font-black shadow-sm'
                 : 'text-white/95 hover:bg-white/18'
             }`}
           >
@@ -672,7 +687,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             onClick={() => setMobileMenuOpen((prev) => !prev)}
             className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-full transition-all cursor-pointer ${
               mobileMenuOpen || currentTab !== 'home'
-                ? 'bg-white text-[#2e58b8] font-black shadow-sm'
+                ? isAppleTvMode
+                  ? 'bg-white/90 text-neutral-950 font-black shadow-sm'
+                  : 'bg-white text-[#2e58b8] font-black shadow-sm'
                 : 'text-white/95 hover:bg-white/18'
             }`}
           >
@@ -688,7 +705,9 @@ export const Navbar: React.FC<NavbarProps> = ({
             }}
             className={`relative min-h-[44px] flex flex-col items-center justify-center gap-0.5 rounded-full transition-all cursor-pointer ${
               activeWatchPartyCode
-                ? 'bg-white text-[#2e58b8] font-black shadow-sm'
+                ? isAppleTvMode
+                  ? 'bg-white/90 text-neutral-950 font-black shadow-sm'
+                  : 'bg-white text-[#2e58b8] font-black shadow-sm'
                 : 'text-white/95 hover:bg-white/18'
             }`}
           >
@@ -700,20 +719,29 @@ export const Navbar: React.FC<NavbarProps> = ({
         </div>
       </nav>
 
-      {/* Mobile Sections Drawer Sheet (Royal Periwinkle Frosted Glass) */}
+      {/* Mobile Sections Drawer Sheet (Adaptive Apple TV Glass on Mobile) */}
       {mobileMenuOpen && (
         <div
-          className="fixed inset-0 top-14 z-50 lg:hidden bg-[#1e428c]/45 backdrop-blur-xl overflow-y-auto pb-24"
+          className={`fixed inset-x-0 bottom-0 top-[calc(3rem+env(safe-area-inset-top))] z-50 lg:hidden backdrop-blur-xl overflow-y-auto overflow-x-clip pb-[calc(6.5rem+env(safe-area-inset-bottom))] ${
+            isAppleTvMode ? 'bg-black/62' : 'bg-[#1e428c]/45'
+          }`}
           dir="rtl"
           onClick={() => setMobileMenuOpen(false)}
         >
           <div
-            className="border-b border-white/35 rounded-b-3xl p-4 space-y-4 glass-modal-panel text-white"
+            className="border-b border-white/20 rounded-b-3xl p-4 space-y-4 glass-modal-panel text-white"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-1 pb-2 border-b border-white/20">
+            <div className="flex items-center justify-between px-1 pb-2 border-b border-white/15">
               <span className="text-sm font-black text-white">الأقسام والإعدادات</span>
-              <span className="text-[11px] text-white/85 whitespace-nowrap shrink-0">AniVerse</span>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                className="w-8 h-8 rounded-full glass-pill flex items-center justify-center text-white cursor-pointer"
+                aria-label="إغلاق القائمة"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
 
             <div className="grid grid-cols-2 gap-2.5">
@@ -726,13 +754,19 @@ export const Navbar: React.FC<NavbarProps> = ({
                     onClick={() => handleChooseTab(item.id)}
                     className={`min-h-[60px] w-full px-3 py-2.5 rounded-2xl border flex items-center gap-2.5 text-right cursor-pointer transition-colors ${
                       active
-                        ? 'bg-white text-[#2e58b8] border-white shadow-sm'
-                        : 'bg-white/15 hover:bg-white/25 border-white/30 text-white'
+                        ? isAppleTvMode
+                          ? 'bg-white text-neutral-950 border-white shadow-sm'
+                          : 'bg-white text-[#2e58b8] border-white shadow-sm'
+                        : 'bg-white/10 hover:bg-white/18 border-white/20 text-white'
                     }`}
                   >
                     <div
                       className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                        active ? 'bg-[#e6effc] text-[#2e58b8]' : 'bg-white/22 text-white'
+                        active
+                          ? isAppleTvMode
+                            ? 'bg-neutral-900/10 text-neutral-950'
+                            : 'bg-[#e6effc] text-[#2e58b8]'
+                          : 'bg-white/15 text-white'
                       }`}
                     >
                       {item.icon}
@@ -741,7 +775,11 @@ export const Navbar: React.FC<NavbarProps> = ({
                       <div className="text-xs font-extrabold truncate">{item.shortLabel}</div>
                       <div
                         className={`text-[10px] truncate ${
-                          active ? 'text-[#3563c2]/85' : 'text-white/80'
+                          active
+                            ? isAppleTvMode
+                              ? 'text-neutral-700'
+                              : 'text-[#3563c2]/85'
+                            : 'text-white/75'
                         }`}
                       >
                         {item.id === 'tv'
@@ -833,12 +871,28 @@ export const Navbar: React.FC<NavbarProps> = ({
                     setMobileMenuOpen(false);
                     onOpenFeaturedReader();
                   }}
-                  className="min-h-[44px] px-3 py-2 rounded-2xl bg-white hover:bg-blue-50 text-[#2e58b8] font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-sm"
+                  className={`min-h-[44px] px-3 py-2 rounded-2xl bg-white hover:bg-white/90 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-sm ${
+                    isAppleTvMode ? 'text-neutral-950' : 'text-[#2e58b8]'
+                  }`}
                 >
                   <Sparkles className="w-4 h-4 shrink-0" />
                   <span className="whitespace-nowrap shrink-0">الفصل الحصري</span>
                 </button>
               </div>
+
+              {currentUser && onSignOut && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileMenuOpen(false);
+                    onSignOut();
+                  }}
+                  className="min-h-[44px] w-full px-4 py-2.5 rounded-2xl bg-rose-500/18 hover:bg-rose-500/28 border border-rose-300/30 text-rose-100 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                >
+                  <LogOut className="w-4 h-4 shrink-0" />
+                  <span>تسجيل الخروج</span>
+                </button>
+              )}
 
               <PWAInstallButton
                 variant="drawer"

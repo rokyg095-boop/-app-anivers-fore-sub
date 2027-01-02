@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 
 export type SiteStyleId =
   | 'cinema-aura'
+  | 'apple-tv-glass'
   | 'spiderverse-stage'
   | 'netflix-3d'
   | 'oli-studio'
@@ -20,6 +21,7 @@ export interface SiteStyleMeta {
   bgHex: string;
   previewType:
     | 'cinema'
+    | 'apple-tv'
     | 'focal-stage'
     | 'wing-3d'
     | 'curved-fan'
@@ -30,9 +32,19 @@ export interface SiteStyleMeta {
 
 export const SITE_STYLES: SiteStyleMeta[] = [
   {
+    id: 'apple-tv-glass',
+    name: 'نمط Apple TV الزجاجي',
+    tag: 'الافتراضي',
+    description: 'زجاج متكيّف شفاف دون لون أزرق ثابت مع كاروسيل بطولي وقوائم Top 10 وإطارات ضوئية ناعمة.',
+    accentHex: '#f5f5f7',
+    secondaryHex: '#8e8e93',
+    bgHex: '#0a0a0e',
+    previewType: 'apple-tv',
+  },
+  {
     id: 'cinema-aura',
     name: 'السماء الزرقاء الزجاجية',
-    tag: 'الافتراضي',
+    tag: 'كلاسيكي',
     description: 'واجهة زجاجية شفافة زرقاء بأجواء أنمي سماوية ناعمة وتفاصيل واضحة.',
     accentHex: '#4c8fe2',
     secondaryHex: '#3d509e',
@@ -102,11 +114,11 @@ export const SITE_STYLES: SiteStyleMeta[] = [
   },
 ];
 
-const STORAGE_KEY = 'aniverse_site_style_v1';
+const STORAGE_KEY = 'aniverse_site_style_v2';
 export const SITE_STYLE_CHANGED_EVENT = 'aniverse:site-style-changed';
 
 export function getSavedSiteStyle(): SiteStyleId {
-  if (typeof window === 'undefined') return 'cinema-aura';
+  if (typeof window === 'undefined') return 'apple-tv-glass';
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY) as SiteStyleId | null;
     if (raw && SITE_STYLES.some((s) => s.id === raw)) {
@@ -115,7 +127,7 @@ export function getSavedSiteStyle(): SiteStyleId {
   } catch {
     // ignore storage errors
   }
-  return 'cinema-aura';
+  return 'apple-tv-glass';
 }
 
 export function setSavedSiteStyle(styleId: SiteStyleId): void {
@@ -165,4 +177,128 @@ export function useSiteStyle(): [SiteStyleId, (next: SiteStyleId) => void, SiteS
   };
 
   return [styleId, updateStyle, getSiteStyleMeta(styleId)];
+}
+
+const EDGE_GLASS_STORAGE_KEY = 'aniverse_edge_glass_v1';
+export const EDGE_GLASS_CHANGED_EVENT = 'aniverse:edge-glass-changed';
+
+export function getSavedEdgeGlassIntensity(): number {
+  if (typeof window === 'undefined') return 75;
+  try {
+    const raw = window.localStorage.getItem(EDGE_GLASS_STORAGE_KEY);
+    if (raw === null) return 75;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.min(100, Math.max(0, Math.round(parsed)));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 75;
+}
+
+export function setSavedEdgeGlassIntensity(intensity: number): void {
+  if (typeof window === 'undefined') return;
+  const clamped = Math.min(100, Math.max(0, Math.round(intensity)));
+  try {
+    window.localStorage.setItem(EDGE_GLASS_STORAGE_KEY, String(clamped));
+  } catch {
+    // ignore storage errors
+  }
+  window.dispatchEvent(
+    new CustomEvent<number>(EDGE_GLASS_CHANGED_EVENT, { detail: clamped })
+  );
+}
+
+export function useEdgeGlassIntensity(): [number, (next: number) => void] {
+  const [intensity, setIntensity] = useState<number>(() => getSavedEdgeGlassIntensity());
+
+  useEffect(() => {
+    const onChanged = (e: Event) => {
+      const custom = e as CustomEvent<number>;
+      if (typeof custom.detail === 'number') {
+        setIntensity(custom.detail);
+      } else {
+        setIntensity(getSavedEdgeGlassIntensity());
+      }
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === EDGE_GLASS_STORAGE_KEY) {
+        setIntensity(getSavedEdgeGlassIntensity());
+      }
+    };
+    window.addEventListener(EDGE_GLASS_CHANGED_EVENT, onChanged);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(EDGE_GLASS_CHANGED_EVENT, onChanged);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const updateIntensity = (next: number) => {
+    const clamped = Math.min(100, Math.max(0, Math.round(next)));
+    setIntensity(clamped);
+    setSavedEdgeGlassIntensity(clamped);
+  };
+
+  return [intensity, updateIntensity];
+}
+
+const SERIES_TRAILER_ONLY_STORAGE_KEY = 'aniverse_series_trailer_only_v1';
+export const SERIES_TRAILER_ONLY_CHANGED_EVENT = 'aniverse:series-trailer-only-changed';
+
+export function getSavedSeriesWithTrailersOnly(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const raw = window.localStorage.getItem(SERIES_TRAILER_ONLY_STORAGE_KEY);
+    if (raw === null) return true;
+    return raw === 'true';
+  } catch {
+    return true;
+  }
+}
+
+export function setSavedSeriesWithTrailersOnly(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(SERIES_TRAILER_ONLY_STORAGE_KEY, String(enabled));
+  } catch {
+    // ignore storage errors
+  }
+  window.dispatchEvent(
+    new CustomEvent<boolean>(SERIES_TRAILER_ONLY_CHANGED_EVENT, { detail: enabled })
+  );
+}
+
+export function useSeriesWithTrailersOnly(): [boolean, (next: boolean) => void] {
+  const [enabled, setEnabled] = useState<boolean>(() => getSavedSeriesWithTrailersOnly());
+
+  useEffect(() => {
+    const onChanged = (e: Event) => {
+      const custom = e as CustomEvent<boolean>;
+      if (typeof custom.detail === 'boolean') {
+        setEnabled(custom.detail);
+      } else {
+        setEnabled(getSavedSeriesWithTrailersOnly());
+      }
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === SERIES_TRAILER_ONLY_STORAGE_KEY) {
+        setEnabled(getSavedSeriesWithTrailersOnly());
+      }
+    };
+    window.addEventListener(SERIES_TRAILER_ONLY_CHANGED_EVENT, onChanged);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(SERIES_TRAILER_ONLY_CHANGED_EVENT, onChanged);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const updateEnabled = (next: boolean) => {
+    setEnabled(next);
+    setSavedSeriesWithTrailersOnly(next);
+  };
+
+  return [enabled, updateEnabled];
 }

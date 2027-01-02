@@ -16,6 +16,7 @@ import { Comic, DubEpisode, DubSeries } from '../data/mockData.ts';
 import { isEpisodeAvailableForWatch } from '../config/nexstream.ts';
 import { useFavorites } from '../utils/favorites.ts';
 import animeSkyBg from '../assets/images/anime_sky_backdrop_1798711303904.jpg';
+import { formatSeriesSeasonEpisode } from '../utils/seriesSeasonBadge.ts';
 
 type BrowseCategoryFilter = 'all' | 'dubbed' | 'movie' | 'anime' | 'tv' | 'comics';
 
@@ -93,12 +94,7 @@ export const BrowseShowcaseSection: React.FC<BrowseShowcaseSectionProps> = ({
           : cat === 'tv'
           ? 'المسلسلات التلفزيونية'
           : 'الأنميشن والكرتون';
-      const seasonsCount = series.seasons?.length || 1;
-      const epCount = series.episodesCount || series.episodes?.length || 0;
-      const metaSummary =
-        cat === 'movie'
-          ? 'فيلم كامل'
-          : `${seasonsCount} ${seasonsCount === 1 ? 'موسم' : 'مواسم'} · ${epCount} حلقة`;
+      const metaSummary = formatSeriesSeasonEpisode(series);
 
       return {
         key: `media-${series.id}`,

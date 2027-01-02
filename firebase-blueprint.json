@@ -246,6 +246,82 @@
         "updatedAt"
       ]
     },
+    "AuthWallpaper": {
+      "title": "AuthWallpaper",
+      "description": "Independent public login/entry screen wallpaper setting managed exclusively by verified admins.",
+      "type": "object",
+      "properties": {
+        "settingId": {
+          "type": "string",
+          "enum": ["authWallpaper"],
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["preset", "url", "upload"],
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "presetId": {
+          "type": "string",
+          "enum": ["obsidian", "graphite-mist", "cinema-charcoal", "anime-sky", "deep-midnight"],
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "wallpaperUrl": {
+          "type": "string",
+          "description": "Safe http(s) URL or server asset path for the login screen background.",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "clarityBoost": {
+          "type": "boolean"
+        },
+        "splashBgType": {
+          "type": "string",
+          "enum": ["image", "video", "poster-wall"],
+          "description": "Active login/splash screen background media type (image, video, or poster-wall).",
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "splashVideoUrl": {
+          "type": "string",
+          "description": "Optional MP4 video URL for the login/splash screen background.",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "settingId",
+        "mode",
+        "presetId",
+        "wallpaperUrl",
+        "clarityBoost",
+        "splashBgType",
+        "splashVideoUrl",
+        "isPublic",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "AdminUser": {
       "title": "AdminUser",
       "description": "Trusted administrator account record authorized to manage episode links and custom works.",
@@ -272,6 +348,145 @@
         }
       },
       "required": ["uid", "role", "createdAt"]
+    },
+    "AdminEmailRegistry": {
+      "title": "AdminEmailRegistry",
+      "description": "Shared list of authorized administrator emails (protected; readable and writable only by verified admins).",
+      "type": "object",
+      "properties": {
+        "configId": {
+          "type": "string",
+          "enum": ["admins"],
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "primaryEmail": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 200
+        },
+        "emails": {
+          "type": "array",
+          "description": "Normalized lowercase list of administrator email addresses (max 50)."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "configId",
+        "primaryEmail",
+        "emails",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GlobalWallpapers": {
+      "title": "GlobalWallpapers",
+      "description": "Shared global wallpaper configuration (unified site wallpaper, per-provider wallpapers, and watch/per-work wallpapers) readable by all visitors and writable only by admins.",
+      "type": "object",
+      "properties": {
+        "settingId": {
+          "type": "string",
+          "enum": ["globalWallpapers"],
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "unifiedMode": {
+          "type": "string",
+          "enum": ["preset", "url", "upload"],
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "unifiedPresetId": {
+          "type": "string",
+          "enum": ["default", "anime-sky", "deep-navy", "aurora-azure", "twilight-blue"],
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "unifiedUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "unifiedClarityBoost": {
+          "type": "boolean"
+        },
+        "providerWallpapers": {
+          "type": "object",
+          "description": "Map of providerId -> safe wallpaper URL for company/platform pages."
+        },
+        "watchDefaultMode": {
+          "type": "string",
+          "enum": ["default", "preset", "url", "upload"],
+          "minLength": 1,
+          "maxLength": 16
+        },
+        "watchDefaultPresetId": {
+          "type": "string",
+          "enum": ["apple-glass-default", "obsidian-cinema", "charcoal-velvet", "anime-sky"],
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "watchDefaultUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "watchDefaultDimLevel": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 85
+        },
+        "watchWorkWallpapers": {
+          "type": "object",
+          "description": "Map of seriesId -> safe watch screen wallpaper URL."
+        },
+        "isPublic": {
+          "type": "boolean"
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "settingId",
+        "unifiedMode",
+        "unifiedPresetId",
+        "unifiedUrl",
+        "unifiedClarityBoost",
+        "providerWallpapers",
+        "watchDefaultMode",
+        "watchDefaultPresetId",
+        "watchDefaultUrl",
+        "watchDefaultDimLevel",
+        "watchWorkWallpapers",
+        "isPublic",
+        "updatedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     },
     "CatalogOverride": {
       "title": "CatalogOverride",
@@ -681,7 +896,13 @@
       "schema": {
         "$ref": "#/entities/GlobalAppearance"
       },
-      "description": "Stores global site settings documents: accessGate (hashed invite gate) and globalAppearance (admin wallpaper brightness)."
+      "description": "Stores global site settings documents: accessGate, globalAppearance, authWallpaper, and globalWallpapers."
+    },
+    "/config/{configId}": {
+      "schema": {
+        "$ref": "#/entities/AdminEmailRegistry"
+      },
+      "description": "Stores protected configuration documents such as the dynamic admin email registry."
     },
     "/admins/{userId}": {
       "schema": {

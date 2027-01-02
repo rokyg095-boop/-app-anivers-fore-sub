@@ -3,16 +3,21 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
+  DocumentSnapshot,
   getDoc,
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, isVerifiedAdminUser, OperationType } from '../firebase.ts';
 import { DubEpisode, DubSeason, DubSeries } from '../data/mockData.ts';
@@ -42,7 +47,7 @@ const CUSTOM_WORKS_META_KEY = 'aniverse_custom_works_meta_v1';
 export const CUSTOM_WORKS_UPDATED_EVENT = 'aniverse_custom_works_updated';
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const CUSTOM_WORKS_QUERY_LIMIT = 120;
-const CUSTOM_WORKS_CACHE_TTL_MS = 5 * 60 * 1000;
+const CUSTOM_WORKS_CACHE_TTL_MS = 10 * 60 * 1000;
 const CUSTOM_WORKS_TIMEOUT_MS = 6500;
 
 export type CustomWorksSyncState =
@@ -819,9 +824,15 @@ export async function syncAllLocalCustomWorksToCloudAndServer(): Promise<{
     const existingIds = new Set<string>();
     snap.forEach((docSnap) => existingIds.add(docSnap.id));
 
-    for (const work of entries) {
-      if (!existingIds.has(work.workId) && VALID_ID_REGEX.test(work.workId)) {
-        await setDoc(doc(db, CUSTOM_WORKS_COLLECTION, work.workId), {
+    const missing = entries.filter(
+      (work) => !existingIds.has(work.workId) && VALID_ID_REGEX.test(work.workId)
+    );
+    const BATCH_SIZE = 100;
+    for (let i = 0; i < missing.length; i += BATCH_SIZE) {
+      const chunk = missing.slice(i, i + BATCH_SIZE);
+      const batch = writeBatch(db);
+      for (const work of chunk) {
+        batch.set(doc(db, CUSTOM_WORKS_COLLECTION, work.workId), {
           workId: work.workId,
           category: work.category,
           title: truncateUtf8(work.title, 200),
@@ -839,8 +850,9 @@ export async function syncAllLocalCustomWorksToCloudAndServer(): Promise<{
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        cloudSyncedCount += 1;
       }
+      await batch.commit();
+      cloudSyncedCount += chunk.length;
     }
   } catch (err) {
     cloudError = err instanceof Error ? err.message : String(err);
@@ -851,6 +863,40 @@ export async function syncAllLocalCustomWorksToCloudAndServer(): Promise<{
     cloudSyncedCount,
     serverMirrored,
     cloudError,
+  };
+}
+
+/**
+ * Deterministic paginated fetch for custom works to reduce Firestore reads.
+ */
+export async function fetchCustomWorksPage(options?: {
+  pageSize?: number;
+  cursor?: DocumentSnapshot | null;
+}): Promise<{
+  items: Record<string, CustomWorkRecord>;
+  lastDoc: DocumentSnapshot | null;
+  hasMore: boolean;
+}> {
+  const pageSize = Math.min(120, Math.max(10, options?.pageSize || 40));
+  const constraints = [
+    where('isPublic', '==', true),
+    orderBy(documentId()),
+    ...(options?.cursor ? [startAfter(options.cursor)] : []),
+    limit(pageSize),
+  ];
+  const snap = await withSyncTimeout(
+    getDocs(query(collection(db, CUSTOM_WORKS_COLLECTION), ...constraints)),
+    CUSTOM_WORKS_TIMEOUT_MS
+  );
+  const items: Record<string, CustomWorkRecord> = {};
+  snap.forEach((docSnap) => {
+    items[docSnap.id] = docDataToCustomWork(docSnap.id, docSnap.data());
+  });
+  const lastDoc = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+  return {
+    items,
+    lastDoc,
+    hasMore: snap.docs.length === pageSize,
   };
 }
 

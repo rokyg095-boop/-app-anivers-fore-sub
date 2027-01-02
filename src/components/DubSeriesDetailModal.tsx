@@ -14,6 +14,10 @@ import {
   Calendar,
   BookOpen,
   Sparkles,
+  Volume2,
+  VolumeX,
+  Clapperboard,
+  SkipForward,
 } from 'lucide-react';
 import { DubSeries, DubSeason, DubEpisode } from '../data/mockData.ts';
 import { SOURCES_UPDATED_EVENT } from '../utils/videoSource';
@@ -24,11 +28,44 @@ import {
 } from '../config/nexstream';
 import { isEpisodeDetectedAsMerged } from '../utils/catalogOverrides';
 import { useFavorites } from '../utils/favorites';
+import { useSiteStyle } from '../utils/siteStyle.ts';
 import {
+  cacheSeasonEpisodeCount,
   fetchTmdbEnrichmentForWork,
+  fetchTmdbVideosForWork,
+  getCachedSeasonEpisodeCounts,
+  getCachedTmdbSeasonEnrichment,
   resolveEnrichedEpisodeDetails,
+  TmdbEpisodeMeta,
+  TmdbVideoPreview,
   TmdbWorkEnrichment,
 } from '../utils/tmdbMetadata';
+
+function mapTmdbEpisodesToDub(
+  episodes: TmdbEpisodeMeta[],
+  seasonNumber: number,
+  series: DubSeries
+): DubEpisode[] {
+  return episodes
+    .filter((ep) => ep.seasonNumber === seasonNumber)
+    .map((ep): DubEpisode => ({
+      id: `${series.id}-s${seasonNumber}e${ep.episodeNumber}`,
+      episodeNumber: ep.episodeNumber,
+      title: ep.name || `الحلقة ${ep.episodeNumber}`,
+      duration: ep.durationText || (series.category === 'movie' ? 'فيلم كامل' : '45:00'),
+      thumbnail: ep.stillUrl || series.bannerImage || series.coverImage,
+      videoUrl: '',
+      dubStudio: series.dubStudio || 'TMDB · NexStream HD',
+      voiceActors: (ep.guestStars || []).map((g) => g.name).filter(Boolean),
+      releaseDate: ep.airDate || '',
+      description: ep.overview || series.synopsis || '',
+    }));
+}
+
+interface SeasonMetaInfo {
+  knownCount: number | null;
+  isPending: boolean;
+}
 
 interface DubSeriesDetailModalProps {
   series: DubSeries;
@@ -47,10 +84,25 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
   const [selectedEpisodeId, setSelectedEpisodeId] = useState<string | null>(null);
   const [tmdbEnrichment, setTmdbEnrichment] = useState<TmdbWorkEnrichment | null>(null);
   const [tmdbLoading, setTmdbLoading] = useState<boolean>(false);
+  const [loadingSeasonNum, setLoadingSeasonNum] = useState<number | null>(null);
+  const [loadedSeasonsByNumber, setLoadedSeasonsByNumber] = useState<Record<number, DubEpisode[]>>(
+    {}
+  );
+  const [fetchedSeasonsMap, setFetchedSeasonsMap] = useState<Record<number, boolean>>({});
+  const [seasonCountsCache, setSeasonCountsCache] = useState<Record<number, number>>(() =>
+    getCachedSeasonEpisodeCounts(series.id, series.tmdbId)
+  );
+  const [videoPreview, setVideoPreview] = useState<TmdbVideoPreview | null>(null);
+  const [isTrailerOpen, setIsTrailerOpen] = useState<boolean>(false);
+  const [isTrailerMuted, setIsTrailerMuted] = useState<boolean>(true);
+  const [backdropSlideIdx, setBackdropSlideIdx] = useState<number>(0);
   const [, setVersionTick] = useState<number>(0);
   const { isFavorite, toggleFavorite } = useFavorites();
+  const [siteStyleId] = useSiteStyle();
+  const isAppleTvMode = siteStyleId === 'apple-tv-glass';
 
   const preWatchPanelRef = useRef<HTMLDivElement>(null);
+  const trailerIframeRef = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
     const handleUpdate = () => setVersionTick((v) => v + 1);
@@ -62,10 +114,20 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
     setSelectedSeasonIndex(0);
     setSelectedEpisodeId(null);
     setTmdbEnrichment(null);
-  }, [series.id]);
+    setLoadingSeasonNum(null);
+    setLoadedSeasonsByNumber({});
+    setFetchedSeasonsMap({});
+    setSeasonCountsCache(getCachedSeasonEpisodeCounts(series.id, series.tmdbId));
+    setVideoPreview(null);
+    setIsTrailerOpen(false);
+    setIsTrailerMuted(true);
+    setBackdropSlideIdx(0);
+  }, [series.id, series.tmdbId]);
 
   const isTmdbSynthesizedWork = series.id.startsWith('tmdb-');
-  const effectiveSeasons: DubSeason[] = React.useMemo(() => {
+  const activeLookupTmdbId = tmdbEnrichment?.tmdbId || series.tmdbId || undefined;
+
+  const { effectiveSeasons, seasonMetaByNumber } = React.useMemo(() => {
     const baseSeasons = Array.isArray(series.seasons) ? series.seasons : [];
     const targetSeasonCount =
       isTmdbSynthesizedWork &&
@@ -76,91 +138,286 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
         ? Math.min(40, tmdbEnrichment.seasonsCount)
         : Math.max(1, baseSeasons.length);
 
-    return Array.from({ length: targetSeasonCount }, (_, idx) => {
+    const metaMap: Record<number, SeasonMetaInfo> = {};
+
+    const seasons: DubSeason[] = Array.from({ length: targetSeasonCount }, (_, idx) => {
       const sNum = idx + 1;
       const existing = baseSeasons.find((s) => s.seasonNumber === sNum) || baseSeasons[idx];
-      const enrichedEpsForSeason =
-        isTmdbSynthesizedWork &&
-        tmdbEnrichment?.found &&
-        Array.isArray(tmdbEnrichment.episodes) &&
-        tmdbEnrichment.episodes.length > 0 &&
-        tmdbEnrichment.episodes.some((ep) => ep.seasonNumber === sNum)
-          ? tmdbEnrichment.episodes
-              .filter((ep) => ep.seasonNumber === sNum)
-              .map((ep): DubEpisode => ({
-                id: `${series.id}-s${sNum}e${ep.episodeNumber}`,
-                episodeNumber: ep.episodeNumber,
-                title: ep.name || `الحلقة ${ep.episodeNumber}`,
-                duration: ep.durationText || (series.category === 'movie' ? 'فيلم كامل' : '45:00'),
-                thumbnail: ep.stillUrl || series.bannerImage || series.coverImage,
-                videoUrl: '',
-                dubStudio: series.dubStudio || 'TMDB · NexStream HD',
-                voiceActors: (ep.guestStars || []).map((g) => g.name).filter(Boolean),
-                releaseDate: ep.airDate || '',
-                description: ep.overview || series.synopsis || '',
-              }))
-          : null;
 
-      if (enrichedEpsForSeason && enrichedEpsForSeason.length > 0) {
+      // Curated local works or movies always display their exact local counts
+      if (!isTmdbSynthesizedWork || series.category === 'movie') {
+        if (existing) {
+          metaMap[sNum] = {
+            knownCount: existing.episodes?.length || existing.episodesCount || 0,
+            isPending: false,
+          };
+          return existing;
+        }
+        metaMap[sNum] = { knownCount: 0, isPending: false };
+        return {
+          id: `${series.id}-s${sNum}`,
+          seasonNumber: sNum,
+          title: `الموسم ${sNum}`,
+          episodesCount: 0,
+          episodes: [],
+        };
+      }
+
+      // 1. Prefer in-session loaded episodes for this exact season (prevents reverting on tab switch)
+      const inSessionEps = loadedSeasonsByNumber[sNum];
+      if (inSessionEps && inSessionEps.length > 0) {
+        metaMap[sNum] = { knownCount: inSessionEps.length, isPending: false };
         return {
           id: existing?.id || `${series.id}-s${sNum}`,
           seasonNumber: sNum,
           title: existing?.title || `الموسم ${sNum}`,
-          episodesCount: enrichedEpsForSeason.length,
-          episodes: enrichedEpsForSeason,
+          episodesCount: inSessionEps.length,
+          episodes: inSessionEps,
         };
       }
 
-      if (existing) return existing;
+      // 2. Check current active tmdbEnrichment payload
+      const currentEnrichedEps =
+        tmdbEnrichment?.found &&
+        Array.isArray(tmdbEnrichment.episodes) &&
+        tmdbEnrichment.episodes.some((ep) => ep.seasonNumber === sNum)
+          ? mapTmdbEpisodesToDub(tmdbEnrichment.episodes, sNum, series)
+          : null;
+      if (currentEnrichedEps && currentEnrichedEps.length > 0) {
+        metaMap[sNum] = { knownCount: currentEnrichedEps.length, isPending: false };
+        return {
+          id: existing?.id || `${series.id}-s${sNum}`,
+          seasonNumber: sNum,
+          title: existing?.title || `الموسم ${sNum}`,
+          episodesCount: currentEnrichedEps.length,
+          episodes: currentEnrichedEps,
+        };
+      }
 
-      return {
-        id: `${series.id}-s${sNum}`,
-        seasonNumber: sNum,
-        title: `الموسم ${sNum}`,
-        episodesCount: 1,
-        episodes: [
-          {
-            id: `${series.id}-s${sNum}e1`,
-            episodeNumber: 1,
-            title: 'الحلقة 1',
-            duration: '45:00',
-            thumbnail: series.bannerImage || series.coverImage,
-            videoUrl: '',
-            dubStudio: series.dubStudio || 'TMDB · NexStream HD',
-            voiceActors: [],
-            releaseDate: '',
-            description: series.synopsis || '',
-          },
-        ],
+      // 3. Check persistent per-season TMDB enrichment cache
+      const cachedSeason = getCachedTmdbSeasonEnrichment(series.id, sNum, activeLookupTmdbId);
+      const cachedEps =
+        cachedSeason?.found &&
+        Array.isArray(cachedSeason.episodes) &&
+        cachedSeason.episodes.some((ep) => ep.seasonNumber === sNum)
+          ? mapTmdbEpisodesToDub(cachedSeason.episodes, sNum, series)
+          : null;
+      if (cachedEps && cachedEps.length > 0) {
+        metaMap[sNum] = { knownCount: cachedEps.length, isPending: false };
+        return {
+          id: existing?.id || `${series.id}-s${sNum}`,
+          seasonNumber: sNum,
+          title: existing?.title || `الموسم ${sNum}`,
+          episodesCount: cachedEps.length,
+          episodes: cachedEps,
+        };
+      }
+
+      // 4. Existing local season with real (> 1) episodes
+      if (existing && ((existing.episodes?.length || 0) > 1 || (existing.episodesCount || 0) > 1)) {
+        metaMap[sNum] = {
+          knownCount: existing.episodes?.length || existing.episodesCount || 0,
+          isPending: false,
+        };
+        return existing;
+      }
+
+      // 5. Cached lightweight episode count for this season
+      const cachedCount = seasonCountsCache[sNum];
+      const hasKnownCachedCount = typeof cachedCount === 'number' && cachedCount > 0;
+
+      // 6. Fetch completed for this season (even if it legitimately has 1 episode)
+      if (fetchedSeasonsMap[sNum]) {
+        const finalCount = hasKnownCachedCount
+          ? cachedCount
+          : existing?.episodes?.length || existing?.episodesCount || 0;
+        metaMap[sNum] = { knownCount: finalCount, isPending: false };
+        return (
+          existing || {
+            id: `${series.id}-s${sNum}`,
+            seasonNumber: sNum,
+            title: `الموسم ${sNum}`,
+            episodesCount: finalCount,
+            episodes: [],
+          }
+        );
+      }
+
+      // 7. Un-fetched placeholder season: never report fake (1)
+      metaMap[sNum] = {
+        knownCount: hasKnownCachedCount ? cachedCount : null,
+        isPending: true,
       };
+      return (
+        existing || {
+          id: `${series.id}-s${sNum}`,
+          seasonNumber: sNum,
+          title: `الموسم ${sNum}`,
+          episodesCount: hasKnownCachedCount ? cachedCount : 0,
+          episodes: [],
+        }
+      );
     });
-  }, [series, isTmdbSynthesizedWork, tmdbEnrichment]);
+
+    return { effectiveSeasons: seasons, seasonMetaByNumber: metaMap };
+  }, [
+    series,
+    isTmdbSynthesizedWork,
+    tmdbEnrichment,
+    loadedSeasonsByNumber,
+    fetchedSeasonsMap,
+    seasonCountsCache,
+    activeLookupTmdbId,
+  ]);
 
   const activeSeason: DubSeason =
     effectiveSeasons[selectedSeasonIndex] || effectiveSeasons[0];
+  const activeSeasonMeta = activeSeason
+    ? seasonMetaByNumber[activeSeason.seasonNumber]
+    : undefined;
   const favorited = isFavorite(series.id);
 
   // Automatic TMDB enrichment for series cast & active season episodes
   useEffect(() => {
     let cancelled = false;
     const seasonNum = activeSeason?.seasonNumber || 1;
+    const cachedSeason = getCachedTmdbSeasonEnrichment(
+      series.id,
+      seasonNum,
+      activeLookupTmdbId
+    );
+
+    if (cachedSeason?.found) {
+      setTmdbEnrichment(cachedSeason);
+      const cachedMapped = Array.isArray(cachedSeason.episodes)
+        ? mapTmdbEpisodesToDub(cachedSeason.episodes, seasonNum, series)
+        : [];
+      if (cachedMapped.length > 0) {
+        setLoadedSeasonsByNumber((prev) =>
+          prev[seasonNum]?.length === cachedMapped.length
+            ? prev
+            : { ...prev, [seasonNum]: cachedMapped }
+        );
+        setFetchedSeasonsMap((prev) =>
+          prev[seasonNum] ? prev : { ...prev, [seasonNum]: true }
+        );
+        if (series.category !== 'movie') {
+          setSeasonCountsCache((prev) =>
+            prev[seasonNum] === cachedMapped.length
+              ? prev
+              : { ...prev, [seasonNum]: cachedMapped.length }
+          );
+          cacheSeasonEpisodeCount(
+            series.id,
+            seasonNum,
+            cachedMapped.length,
+            cachedSeason.tmdbId || series.tmdbId
+          );
+        }
+      }
+    }
+
+    setLoadingSeasonNum(seasonNum);
     setTmdbLoading(true);
     void fetchTmdbEnrichmentForWork(series, seasonNum)
       .then((data) => {
-        if (!cancelled && data?.found) {
+        if (cancelled) return;
+        if (data?.found) {
           setTmdbEnrichment(data);
+          const epsForSeason = Array.isArray(data.episodes)
+            ? mapTmdbEpisodesToDub(data.episodes, seasonNum, series)
+            : [];
+          if (epsForSeason.length > 0) {
+            setLoadedSeasonsByNumber((prev) => ({ ...prev, [seasonNum]: epsForSeason }));
+            if (series.category !== 'movie') {
+              setSeasonCountsCache((prev) => ({
+                ...prev,
+                [seasonNum]: epsForSeason.length,
+              }));
+              cacheSeasonEpisodeCount(
+                series.id,
+                seasonNum,
+                epsForSeason.length,
+                data.tmdbId || series.tmdbId
+              );
+            }
+          }
+          setFetchedSeasonsMap((prev) => ({ ...prev, [seasonNum]: true }));
+        } else {
+          setFetchedSeasonsMap((prev) => ({ ...prev, [seasonNum]: true }));
         }
       })
       .finally(() => {
-        if (!cancelled) setTmdbLoading(false);
+        if (!cancelled) {
+          setLoadingSeasonNum((cur) => (cur === seasonNum ? null : cur));
+          setTmdbLoading(false);
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [series.id, series.tmdbId, series.title, series.originalTitle, series.category, activeSeason?.seasonNumber]);
+  }, [
+    series.id,
+    series.tmdbId,
+    series.title,
+    series.originalTitle,
+    series.category,
+    activeSeason?.seasonNumber,
+  ]);
 
   const resolvedTmdbId = tmdbEnrichment?.tmdbId || series.tmdbId || undefined;
+
+  useEffect(() => {
+    let cancelled = false;
+    const mediaType: 'movie' | 'tv' = series.category === 'movie' ? 'movie' : 'tv';
+    fetchTmdbVideosForWork({
+      tmdbId: resolvedTmdbId,
+      mediaType,
+      title: series.title,
+      originalTitle: series.originalTitle,
+    })
+      .then((res) => {
+        if (!cancelled && res) {
+          setVideoPreview(res);
+          if (isAppleTvMode && res.trailer) {
+            setIsTrailerMuted(true);
+            setIsTrailerOpen(true);
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [series.id, resolvedTmdbId, series.category, series.title, series.originalTitle, isAppleTvMode]);
+
+  useEffect(() => {
+    if (!isTrailerOpen || videoPreview?.trailer) return;
+    const slidesCount = videoPreview?.backdrops?.length || 0;
+    if (slidesCount <= 1) return;
+    const timer = window.setInterval(() => {
+      setBackdropSlideIdx((prev) => (prev + 1) % slidesCount);
+    }, 3800);
+    return () => window.clearInterval(timer);
+  }, [isTrailerOpen, videoPreview?.trailer, videoPreview?.backdrops]);
+
+  const toggleTrailerMute = () => {
+    const nextMuted = !isTrailerMuted;
+    setIsTrailerMuted(nextMuted);
+    try {
+      trailerIframeRef.current?.contentWindow?.postMessage(
+        JSON.stringify({
+          event: 'command',
+          func: nextMuted ? 'mute' : 'unMute',
+          args: [],
+        }),
+        'https://www.youtube-nocookie.com'
+      );
+    } catch {
+      // ignore cross-origin postMessage errors
+    }
+  };
   const seriesWithTmdb: DubSeries = React.useMemo(
     () => ({
       ...series,
@@ -236,7 +493,9 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#122d68]/65 p-2 sm:p-5 backdrop-blur-2xl overflow-y-auto"
+      className={`fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-5 backdrop-blur-2xl overflow-y-auto ${
+        isAppleTvMode ? 'bg-black/42' : 'bg-[#122d68]/65'
+      }`}
       dir="rtl"
       onClick={onClose}
     >
@@ -249,12 +508,20 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
           className="w-full h-full object-cover scale-125 blur-3xl opacity-30"
           referrerPolicy="no-referrer"
         />
-        <div className="absolute inset-0 bg-gradient-to-b from-[#1d4894]/70 via-[#2b68c0]/65 to-[#17397c]/85" />
+        <div
+          className={`absolute inset-0 bg-gradient-to-b ${
+            isAppleTvMode
+              ? 'from-black/75 via-black/60 to-black/88'
+              : 'from-[#1d4894]/70 via-[#2b68c0]/65 to-[#17397c]/85'
+          }`}
+        />
       </div>
 
-      {/* Sky-Blue Frosted-Glass Container */}
+      {/* Frosted-Glass Container */}
       <div
-        className="relative w-full max-w-6xl rounded-3xl overflow-hidden glass-modal-panel my-auto flex flex-col max-h-[93dvh]"
+        className={`relative w-full max-w-6xl rounded-3xl overflow-hidden glass-modal-panel my-auto flex flex-col max-h-[93dvh] ${
+          isAppleTvMode ? 'adaptive-edge-rim' : ''
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Scrollable Content Shell */}
@@ -287,9 +554,21 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                   referrerPolicy="no-referrer"
                 />
               </div>
-              {/* Luminous blue glass contrast scrims */}
-              <div className="absolute inset-0 bg-gradient-to-l from-[#1a3e88]/90 via-[#214ea0]/58 to-transparent" />
-              <div className="absolute inset-0 bg-gradient-to-t from-[#1e4696] via-[#214fa3]/32 to-white/[0.08]" />
+              {/* Adaptive glass contrast scrims */}
+              <div
+                className={`absolute inset-0 bg-gradient-to-l ${
+                  isAppleTvMode
+                    ? 'from-[#0d0d11]/92 via-[#0d0d11]/55 to-transparent'
+                    : 'from-[#1a3e88]/90 via-[#214ea0]/58 to-transparent'
+                }`}
+              />
+              <div
+                className={`absolute inset-0 bg-gradient-to-t ${
+                  isAppleTvMode
+                    ? 'from-[#0d0d11] via-[#0d0d11]/35 to-white/[0.05]'
+                    : 'from-[#1e4696] via-[#214fa3]/32 to-white/[0.08]'
+                }`}
+              />
             </div>
 
             {/* Minimal Frosted Top Header inside Detail View */}
@@ -347,12 +626,59 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                         ★ {series.rating || tmdbEnrichment?.rating || 9.0}
                       </span>
                       <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">
-                        {effectiveSeasons.length}{' '}
-                        {effectiveSeasons.length === 1 ? 'موسم' : 'مواسم'}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">{seriesWithTmdb.episodesCount} حلقة</span>
+                      {series.category === 'movie' ? (
+                        <span className="tabular-nums">فيلم كامل</span>
+                      ) : (
+                        <>
+                          <span className="tabular-nums">
+                            {effectiveSeasons.length}{' '}
+                            {effectiveSeasons.length === 1 ? 'موسم' : 'مواسم'}
+                          </span>
+                          {(() => {
+                            const allKnownCounts = effectiveSeasons.map(
+                              (s) => seasonMetaByNumber[s.seasonNumber]?.knownCount ?? null
+                            );
+                            const allKnown =
+                              allKnownCounts.length > 0 &&
+                              allKnownCounts.every((c) => c !== null && c > 0);
+                            const totalFromKnown = allKnown
+                              ? allKnownCounts.reduce<number>((acc, c) => acc + (c || 0), 0)
+                              : null;
+
+                            const headerEpisodeCount = !isTmdbSynthesizedWork
+                              ? seriesWithTmdb.episodesCount
+                              : tmdbEnrichment?.episodesCount && tmdbEnrichment.episodesCount > 1
+                              ? tmdbEnrichment.episodesCount
+                              : totalFromKnown !== null
+                              ? totalFromKnown
+                              : series.episodesCount && series.episodesCount > 1
+                              ? series.episodesCount
+                              : activeSeasonMeta?.knownCount && activeSeasonMeta.knownCount > 0
+                              ? activeSeasonMeta.knownCount
+                              : null;
+
+                            if (headerEpisodeCount !== null && headerEpisodeCount > 0) {
+                              return (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="tabular-nums">{headerEpisodeCount} حلقة</span>
+                                </>
+                              );
+                            }
+                            if (tmdbLoading) {
+                              return (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-white/60 animate-pulse">
+                                    جاري التحميل...
+                                  </span>
+                                </>
+                              );
+                            }
+                            return null;
+                          })()}
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span className="text-white/75">
                         {series.genres.slice(0, 3).join('، ')}
@@ -473,10 +799,37 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                             seriesWithTmdb
                           )
                         }
-                        className="min-h-[44px] px-6 py-2.5 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] font-black text-xs sm:text-sm flex items-center gap-2.5 shadow-lg transition-all cursor-pointer active:scale-95"
+                        className={`min-h-[44px] px-6 py-2.5 rounded-full bg-white font-black text-xs sm:text-sm flex items-center gap-2.5 shadow-lg transition-all cursor-pointer active:scale-95 whitespace-nowrap shrink-0 ${
+                          isAppleTvMode ? 'hover:bg-white/90 text-neutral-950' : 'hover:bg-sky-50 text-[#1b3268]'
+                        }`}
                       >
-                        <Play className="w-4 h-4 fill-[#1b3268] translate-x-[1px]" />
+                        <Play
+                          className={`w-4 h-4 translate-x-[1px] ${
+                            isAppleTvMode ? 'fill-neutral-950 text-neutral-950' : 'fill-[#1b3268] text-[#1b3268]'
+                          }`}
+                        />
                         <span>شاهد الآن</span>
+                      </button>
+                    )}
+
+                    {(videoPreview?.trailer || (videoPreview?.backdrops && videoPreview.backdrops.length > 0)) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsTrailerMuted(true);
+                          setBackdropSlideIdx(0);
+                          setIsTrailerOpen((prev) => !prev);
+                        }}
+                        className="min-h-[44px] px-5 py-2.5 rounded-full glass-pill glass-pill-hover text-white font-bold text-xs sm:text-sm flex items-center gap-2 transition-all cursor-pointer active:scale-95 whitespace-nowrap shrink-0"
+                      >
+                        <Clapperboard className="w-4 h-4 shrink-0" />
+                        <span>
+                          {isTrailerOpen
+                            ? 'إخفاء المعاينة'
+                            : videoPreview?.trailer
+                            ? 'مشاهدة الإعلان'
+                            : 'معاينة المشاهد'}
+                        </span>
                       </button>
                     )}
 
@@ -516,6 +869,108 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                     )}
                   </div>
 
+                  {/* Skippable TMDB Trailer / Visual Backdrops Pre-roll Stage */}
+                  {isTrailerOpen && (videoPreview?.trailer || (videoPreview?.backdrops?.length || 0) > 0) && (
+                    <div className="pt-3">
+                      <div className="relative w-full aspect-video max-h-[340px] rounded-2xl overflow-hidden bg-black/70 border border-white/20 shadow-2xl adaptive-edge-rim">
+                        {videoPreview?.trailer ? (
+                          <iframe
+                            ref={trailerIframeRef}
+                            src={videoPreview.trailer.embedUrl}
+                            title={videoPreview.trailer.name || `إعلان ${series.title}`}
+                            className="w-full h-full border-0"
+                            onLoad={() => {
+                              try {
+                                trailerIframeRef.current?.contentWindow?.postMessage(
+                                  JSON.stringify({ event: 'listening', id: series.id }),
+                                  'https://www.youtube-nocookie.com'
+                                );
+                              } catch {}
+                            }}
+                            allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
+                            allowFullScreen
+                          />
+                        ) : (
+                          <div className="relative w-full h-full overflow-hidden">
+                            <img
+                              key={`bd-slide-${backdropSlideIdx}`}
+                              src={videoPreview?.backdrops?.[backdropSlideIdx] || heroBackdrop}
+                              alt={series.title}
+                              referrerPolicy="no-referrer"
+                              className="w-full h-full object-cover apple-tv-hero-reveal"
+                            />
+                            <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-transparent to-black/25 pointer-events-none" />
+                            {(videoPreview?.backdrops?.length || 0) > 1 && (
+                              <div className="absolute bottom-14 inset-x-0 flex items-center justify-center gap-1.5 z-10">
+                                {videoPreview!.backdrops.map((_, idx) => (
+                                  <button
+                                    key={`bd-dot-${idx}`}
+                                    type="button"
+                                    onClick={() => setBackdropSlideIdx(idx)}
+                                    aria-label={`مشهد ${idx + 1}`}
+                                    className={`h-1.5 rounded-full transition-all cursor-pointer ${
+                                      idx === backdropSlideIdx ? 'w-6 bg-white' : 'w-1.5 bg-white/45'
+                                    }`}
+                                  />
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Overlay Pre-roll Controls: Mute/Unmute, Skip, Watch Now */}
+                        <div className="absolute inset-x-0 bottom-0 p-2.5 sm:p-3 bg-gradient-to-t from-black/85 via-black/45 to-transparent flex flex-wrap items-center justify-between gap-2 z-20">
+                          <div className="flex items-center gap-2">
+                            {videoPreview?.trailer && (
+                              <button
+                                type="button"
+                                onClick={toggleTrailerMute}
+                                className="min-h-[34px] px-3 py-1 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 backdrop-blur-md text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                {isTrailerMuted ? (
+                                  <>
+                                    <VolumeX className="w-3.5 h-3.5" />
+                                    <span>تشغيل الصوت</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Volume2 className="w-3.5 h-3.5" />
+                                    <span>كتم الصوت</span>
+                                  </>
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setIsTrailerOpen(false)}
+                              className="min-h-[34px] px-3 py-1 rounded-full bg-white/15 hover:bg-white/25 border border-white/25 backdrop-blur-md text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <SkipForward className="w-3.5 h-3.5" />
+                              <span>تخطي العرض</span>
+                            </button>
+                          </div>
+
+                          {firstPlayableEpisode && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsTrailerOpen(false);
+                                onPlayEpisode(
+                                  buildEnrichedPlayableEpisode(firstPlayableEpisode),
+                                  seriesWithTmdb
+                                );
+                              }}
+                              className="min-h-[34px] px-4 py-1 rounded-full bg-white hover:bg-white/90 text-neutral-950 text-xs font-black flex items-center gap-1.5 shadow-md cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <Play className="w-3.5 h-3.5 fill-neutral-950 text-neutral-950" />
+                              <span>بدء المشاهدة الآن</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Quick Previews Row ("معاينة الحلقات") */}
                   {previewEpisodes.length > 0 && (
                     <div className="pt-4">
@@ -553,7 +1008,13 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                                 }`}
                                 referrerPolicy="no-referrer"
                               />
-                              <div className="absolute inset-0 bg-gradient-to-t from-[#163676]/85 via-[#1c4490]/20 to-transparent" />
+                              <div
+                                className={`absolute inset-0 bg-gradient-to-t ${
+                                  isAppleTvMode
+                                    ? 'from-black/75 via-black/15 to-transparent'
+                                    : 'from-[#163676]/85 via-[#1c4490]/20 to-transparent'
+                                }`}
+                              />
 
                               {/* Direct Play Trigger on center ring */}
                               <div className="absolute inset-0 flex items-center justify-center">
@@ -563,12 +1024,24 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                                     onPlayEpisode(buildEnrichedPlayableEpisode(ep), seriesWithTmdb);
                                   }}
                                   title="تشغيل الحلقة مباشرة"
-                                  className="w-9 h-9 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] flex items-center justify-center shadow-lg group-hover:scale-110 transition-all"
+                                  className={`w-9 h-9 rounded-full bg-white flex items-center justify-center shadow-lg group-hover:scale-110 transition-all ${
+                                    isAppleTvMode
+                                      ? 'hover:bg-white/90 text-neutral-950'
+                                      : 'hover:bg-sky-50 text-[#1b3268]'
+                                  }`}
                                 >
                                   {available ? (
-                                    <Play className="w-4 h-4 fill-[#1b3268] translate-x-[1px]" />
+                                    <Play
+                                      className={`w-4 h-4 translate-x-[1px] ${
+                                        isAppleTvMode ? 'fill-neutral-950' : 'fill-[#1b3268]'
+                                      }`}
+                                    />
                                   ) : (
-                                    <Lock className="w-3.5 h-3.5 text-[#1b3268]" />
+                                    <Lock
+                                      className={`w-3.5 h-3.5 ${
+                                        isAppleTvMode ? 'text-neutral-950' : 'text-[#1b3268]'
+                                      }`}
+                                    />
                                   )}
                                 </span>
                               </div>
@@ -590,7 +1063,13 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                 </div>
 
                 {/* Left Column (RTL): Crisp Framed Artwork Poster */}
-                <div className="w-40 sm:w-48 lg:w-56 aspect-[2/3] rounded-2xl overflow-hidden shrink-0 border border-white/35 shadow-xl bg-[#1a3e88]/40">
+                <div
+                  className={`w-40 sm:w-48 lg:w-56 aspect-[2/3] rounded-2xl overflow-hidden shrink-0 border shadow-xl ${
+                    isAppleTvMode
+                      ? 'border-white/20 bg-white/5 adaptive-edge-rim'
+                      : 'border-white/35 bg-[#1a3e88]/40'
+                  }`}
+                >
                   <img
                     src={series.coverImage || series.bannerImage}
                     alt={series.title}
@@ -699,7 +1178,11 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
           </div>
 
           {/* Season Switcher, Pre-Watch Episode Inspector & Episodes Grid */}
-          <div className="p-5 sm:p-8 space-y-6 bg-[#183d8a]/30">
+          <div
+            className={`p-5 sm:p-8 space-y-6 ${
+              isAppleTvMode ? 'bg-white/[0.03] backdrop-blur-md' : 'bg-[#183d8a]/30'
+            }`}
+          >
             {/* Pre-Watch Episode Inspector Stage ("قبل الدخول للحلقة: اسم الحلقة + القصة الصغيرة + الممثلون") */}
             {inspectedEpisode && inspectedResolved && (
               <div
@@ -708,14 +1191,24 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
               >
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-0">
                   {/* Episode Still Thumbnail */}
-                  <div className="lg:col-span-5 relative aspect-video lg:aspect-auto lg:min-h-[260px] bg-[#1a3e88]/40 overflow-hidden">
+                  <div
+                    className={`lg:col-span-5 relative aspect-video lg:aspect-auto lg:min-h-[260px] overflow-hidden ${
+                      isAppleTvMode ? 'bg-white/5' : 'bg-[#1a3e88]/40'
+                    }`}
+                  >
                     <img
                       src={inspectedResolved.thumbnail || series.coverImage}
                       alt={inspectedResolved.title}
                       className="w-full h-full object-cover"
                       referrerPolicy="no-referrer"
                     />
-                    <div className="absolute inset-0 bg-gradient-to-t from-[#163676]/90 via-[#1d4694]/20 to-transparent" />
+                    <div
+                      className={`absolute inset-0 bg-gradient-to-t ${
+                        isAppleTvMode
+                          ? 'from-black/80 via-black/20 to-transparent'
+                          : 'from-[#163676]/90 via-[#1d4694]/20 to-transparent'
+                      }`}
+                    />
                     <div className="absolute top-3 right-3 px-3 py-1 rounded-full glass-pill text-[11px] font-bold text-white tabular-nums whitespace-nowrap shrink-0">
                       الحلقة {inspectedEpisode.episodeNumber}
                     </div>
@@ -870,9 +1363,17 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                         onClick={() =>
                           onPlayEpisode(buildEnrichedPlayableEpisode(inspectedEpisode), seriesWithTmdb)
                         }
-                        className="min-h-[44px] px-6 py-2.5 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] font-black text-xs sm:text-sm flex items-center gap-2 shadow-lg transition-all cursor-pointer active:scale-95"
+                        className={`min-h-[44px] px-6 py-2.5 rounded-full bg-white font-black text-xs sm:text-sm flex items-center gap-2 shadow-lg transition-all cursor-pointer active:scale-95 ${
+                          isAppleTvMode
+                            ? 'hover:bg-white/90 text-neutral-950'
+                            : 'hover:bg-sky-50 text-[#1b3268]'
+                        }`}
                       >
-                        <Play className="w-4 h-4 fill-[#1b3268]" />
+                        <Play
+                          className={`w-4 h-4 ${
+                            isAppleTvMode ? 'fill-neutral-950' : 'fill-[#1b3268]'
+                          }`}
+                        />
                         <span>
                           {isEpisodeAvailable(inspectedEpisode)
                             ? 'دخول ومشاهدة الحلقة الآن'
@@ -933,8 +1434,21 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                   <span>المواسم والحلقات (اضغط لعرض القصة والممثلين)</span>
                 </h3>
                 {activeSeason && (() => {
+                  const isSeasonCountPending =
+                    Boolean(activeSeasonMeta?.isPending) && activeSeasonMeta?.knownCount === null;
+                  if (isSeasonCountPending) {
+                    if (tmdbLoading && loadingSeasonNum === activeSeason.seasonNumber) {
+                      return (
+                        <span className="text-xs text-sky-100/75 animate-pulse whitespace-nowrap shrink-0">
+                          جاري تحميل الحلقات...
+                        </span>
+                      );
+                    }
+                    return null;
+                  }
                   const availCount = activeSeason.episodes.filter(isEpisodeAvailable).length;
-                  const soonCount = activeSeason.episodes.length - availCount;
+                  const soonCount = Math.max(0, activeSeason.episodes.length - availCount);
+                  if (activeSeason.episodes.length === 0) return null;
                   return (
                     <span className="text-xs text-sky-100/85 tabular-nums whitespace-nowrap shrink-0">
                       {availCount} متاحة
@@ -947,6 +1461,10 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
               <div className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar">
                 {effectiveSeasons.map((season, idx) => {
                   const active = selectedSeasonIndex === idx;
+                  const meta = seasonMetaByNumber[season.seasonNumber];
+                  const knownCount = meta?.knownCount ?? null;
+                  const isLoadingThisSeason =
+                    tmdbLoading && loadingSeasonNum === season.seasonNumber && knownCount === null;
                   return (
                     <button
                       key={season.id}
@@ -957,18 +1475,43 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                       }}
                       className={`min-h-[40px] px-4 py-2 rounded-full text-xs sm:text-sm font-bold transition-all cursor-pointer flex items-center gap-2 shrink-0 whitespace-nowrap border backdrop-blur-md ${
                         active
-                          ? 'bg-white text-[#1b3268] border-white shadow-lg'
+                          ? isAppleTvMode
+                            ? 'bg-white text-neutral-950 border-white shadow-lg'
+                            : 'bg-white text-[#1b3268] border-white shadow-lg'
                           : 'glass-pill glass-pill-hover text-white'
                       }`}
                     >
                       <span>{season.title}</span>
-                      <span
-                        className={`text-[11px] font-mono tabular-nums ${
-                          active ? 'text-[#2e58b8]' : 'text-sky-100/80'
-                        }`}
-                      >
-                        ({season.episodes.length})
-                      </span>
+                      {knownCount !== null ? (
+                        <span
+                          className={`text-[11px] font-mono tabular-nums ${
+                            active
+                              ? isAppleTvMode
+                                ? 'text-neutral-700'
+                                : 'text-[#2e58b8]'
+                              : isAppleTvMode
+                              ? 'text-white/75'
+                              : 'text-sky-100/80'
+                          }`}
+                        >
+                          ({knownCount})
+                        </span>
+                      ) : isLoadingThisSeason ? (
+                        <span
+                          aria-label="جاري تحميل عدد الحلقات"
+                          className={`text-[11px] font-mono animate-pulse ${
+                            active
+                              ? isAppleTvMode
+                                ? 'text-neutral-500'
+                                : 'text-[#2e58b8]/70'
+                              : isAppleTvMode
+                              ? 'text-white/60'
+                              : 'text-sky-100/65'
+                          }`}
+                        >
+                          (...)
+                        </span>
+                      ) : null}
                     </button>
                   );
                 })}
@@ -978,7 +1521,25 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
             {/* Episodes Grid in Translucent Blue Glass Cards */}
             {activeSeason && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                {activeSeason.episodes.map((ep) => {
+                {activeSeasonMeta?.isPending &&
+                tmdbLoading &&
+                loadingSeasonNum === activeSeason.seasonNumber ? (
+                  Array.from({ length: 4 }, (_, skeletonIdx) => (
+                    <div
+                      key={`ep-skeleton-${activeSeason.seasonNumber}-${skeletonIdx}`}
+                      aria-hidden="true"
+                      className="rounded-2xl p-3 border border-white/15 bg-white/10 backdrop-blur-md flex gap-3.5 animate-pulse"
+                    >
+                      <div className="w-32 sm:w-36 aspect-video rounded-xl bg-white/15 shrink-0" />
+                      <div className="flex-1 flex flex-col justify-center gap-2.5 py-1">
+                        <div className="h-3.5 w-2/3 rounded bg-white/20" />
+                        <div className="h-3 w-full rounded bg-white/12" />
+                        <div className="h-3 w-4/5 rounded bg-white/10" />
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  activeSeason.episodes.map((ep) => {
                   const available = isEpisodeAvailable(ep);
                   const merged = isEpisodeDetectedAsMerged(ep);
                   const resolvedEp = resolveEnrichedEpisodeDetails(
@@ -1010,7 +1571,13 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                       }`}
                     >
                       {/* Thumbnail Area (Click center play icon to jump straight to video) */}
-                      <div className="relative w-32 sm:w-36 aspect-video rounded-xl overflow-hidden shrink-0 bg-[#1a3e88]/40 border border-white/20">
+                      <div
+                        className={`relative w-32 sm:w-36 aspect-video rounded-xl overflow-hidden shrink-0 border ${
+                          isAppleTvMode
+                            ? 'bg-white/5 border-white/15'
+                            : 'bg-[#1a3e88]/40 border-white/20'
+                        }`}
+                      >
                         <img
                           src={resolvedEp.thumbnail || series.coverImage}
                           alt={resolvedEp.title}
@@ -1032,11 +1599,25 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                           }}
                           title="تشغيل الحلقة مباشرة"
                           aria-label={`تشغيل ${resolvedEp.title}`}
-                          className="absolute inset-0 flex items-center justify-center bg-[#14306e]/25 hover:bg-[#14306e]/40 transition-colors cursor-pointer"
+                          className={`absolute inset-0 flex items-center justify-center transition-colors cursor-pointer ${
+                            isAppleTvMode
+                              ? 'bg-black/25 hover:bg-black/45'
+                              : 'bg-[#14306e]/25 hover:bg-[#14306e]/40'
+                          }`}
                         >
                           {available ? (
-                            <span className="w-9 h-9 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] flex items-center justify-center shadow-lg group-hover:scale-110 transition-all">
-                              <Play className="w-4 h-4 fill-[#1b3268] translate-x-[1px]" />
+                            <span
+                              className={`w-9 h-9 rounded-full bg-white flex items-center justify-center shadow-lg group-hover:scale-110 transition-all ${
+                                isAppleTvMode
+                                  ? 'hover:bg-white/90 text-neutral-950'
+                                  : 'hover:bg-sky-50 text-[#1b3268]'
+                              }`}
+                            >
+                              <Play
+                                className={`w-4 h-4 translate-x-[1px] ${
+                                  isAppleTvMode ? 'fill-neutral-950' : 'fill-[#1b3268]'
+                                }`}
+                              />
                             </span>
                           ) : (
                             <span className="w-8 h-8 rounded-full glass-pill text-white flex items-center justify-center">
@@ -1104,7 +1685,8 @@ export const DubSeriesDetailModal: React.FC<DubSeriesDetailModalProps> = ({
                       </div>
                     </div>
                   );
-                })}
+                  })
+                )}
               </div>
             )}
           </div>

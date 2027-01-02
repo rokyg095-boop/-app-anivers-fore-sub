@@ -1,0 +1,63 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global Safety Net - Default Deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'rokyg095@gmail.com'
+        || firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidImageUpload() {
+      return request.resource != null
+        && request.resource.size <= 12 * 1024 * 1024
+        && request.resource.contentType.matches('^image/(png|jpeg|jpg|webp|avif|gif)$');
+    }
+
+    function isValidSubtitleUpload() {
+      return request.resource != null
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType.matches('^(text/vtt|text/plain|application/octet-stream)$');
+    }
+
+    // Public catalog assets & site wallpapers: readable publicly, writable ONLY by verified admins
+    match /public/{allPaths=**} {
+      allow read: if true;
+      allow write: if isAdmin() && (isValidImageUpload() || isValidSubtitleUpload());
+      allow delete: if isAdmin();
+    }
+
+    match /wallpapers/{fileName} {
+      allow read: if true;
+      allow create, update: if isAdmin()
+        && fileName.matches('^[a-zA-Z0-9._\\-]{1,128}$')
+        && isValidImageUpload();
+      allow delete: if isAdmin();
+    }
+
+    // Private per-user uploads (e.g. avatar): readable/writable only by owner or admin
+    match /users/{userId}/{fileName} {
+      allow read: if isVerifiedUser() && (request.auth.uid == userId || isAdmin());
+      allow create, update: if isVerifiedUser()
+        && request.auth.uid == userId
+        && fileName.matches('^[a-zA-Z0-9._\\-]{1,128}$')
+        && request.resource.size <= 2 * 1024 * 1024
+        && request.resource.contentType.matches('^image/(png|jpeg|jpg|webp)$');
+      allow delete: if isVerifiedUser() && (request.auth.uid == userId || isAdmin());
+    }
+  }
+}

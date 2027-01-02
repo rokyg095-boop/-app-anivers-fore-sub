@@ -2,18 +2,23 @@ import {
   collection,
   deleteDoc,
   doc,
+  documentId,
+  DocumentSnapshot,
   getDoc,
   getDocs,
   limit,
   onSnapshot,
+  orderBy,
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   Timestamp,
   updateDoc,
   where,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, isVerifiedAdminUser, OperationType } from '../firebase.ts';
+import { dedupeWorks } from './dedupeWorks.ts';
 import {
   ALL_MEDIA_WORKS,
   ANIME_WORKS,
@@ -80,7 +85,7 @@ const CATALOG_OVERRIDES_META_KEY = 'aniverse_catalog_overrides_meta_v1';
 export const CATALOG_OVERRIDES_UPDATED_EVENT = 'aniverse_catalog_overrides_updated';
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 const OVERRIDES_QUERY_LIMIT = 150;
-const OVERRIDES_CACHE_TTL_MS = 5 * 60 * 1000;
+const OVERRIDES_CACHE_TTL_MS = 10 * 60 * 1000;
 const OVERRIDES_TIMEOUT_MS = 6500;
 
 function readLocalJson<T>(key: string, fallback: T): T {
@@ -321,6 +326,40 @@ export async function syncCatalogOverridesFromCloud(
   return run;
 }
 
+/**
+ * Deterministic paginated fetch for catalogOverrides to keep Firestore reads bounded.
+ */
+export async function fetchCatalogOverridesPage(options?: {
+  pageSize?: number;
+  cursor?: DocumentSnapshot | null;
+}): Promise<{
+  items: Record<string, CatalogOverrideRecord>;
+  lastDoc: DocumentSnapshot | null;
+  hasMore: boolean;
+}> {
+  const pageSize = Math.min(150, Math.max(10, options?.pageSize || 50));
+  const constraints = [
+    where('isPublic', '==', true),
+    orderBy(documentId()),
+    ...(options?.cursor ? [startAfter(options.cursor)] : []),
+    limit(pageSize),
+  ];
+  const snap = await withOverridesTimeout(
+    getDocs(query(collection(db, CATALOG_OVERRIDES_COLLECTION), ...constraints)),
+    OVERRIDES_TIMEOUT_MS
+  );
+  const items: Record<string, CatalogOverrideRecord> = {};
+  snap.forEach((docSnap) => {
+    items[docSnap.id] = docToCatalogOverride(docSnap.id, docSnap.data());
+  });
+  const lastDoc = snap.docs.length > 0 ? snap.docs[snap.docs.length - 1] : null;
+  return {
+    items,
+    lastDoc,
+    hasMore: snap.docs.length === pageSize,
+  };
+}
+
 export function attachCatalogOverridesRealtimeListener(): () => void {
   const qCatalog = query(
     collection(db, CATALOG_OVERRIDES_COLLECTION),
@@ -521,18 +560,19 @@ export function getEffectiveWorksByCategory(category: CustomWorkCategory): DubSe
   for (const item of getCustomSeriesByCategory(category)) {
     deduped.set(item.id, item);
   }
-  return Array.from(deduped.values())
+  const combined = Array.from(deduped.values())
     .filter((s) => !isSeriesDeleted(s.id))
     .map(applyOverridesToSeries);
+  return dedupeWorks(combined);
 }
 
 export function getAllEffectiveMediaWorks(): DubSeries[] {
-  return [
+  return dedupeWorks([
     ...getEffectiveWorksByCategory('dubbed'),
     ...getEffectiveWorksByCategory('anime'),
     ...getEffectiveWorksByCategory('tv'),
     ...getEffectiveWorksByCategory('movie'),
-  ];
+  ]);
 }
 
 export function getDeletedBuiltInWorks(): DubSeries[] {

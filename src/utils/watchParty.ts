@@ -43,6 +43,7 @@ export interface WatchPartyRoom {
   manualTimestampText: string;
   playbackRevision: number;
   status: 'active' | 'ended';
+  syncedTimestamp?: number;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }
@@ -186,6 +187,77 @@ export function buildWatchPartyShareUrl(roomCode: string): string {
   return url.toString();
 }
 
+export const WATCH_PARTY_STALE_MS = 12_000;
+const WP_SYNC_PREFIX = '[WP_SYNC:';
+
+export type WatchPartySyncState = 'waiting' | 'ready';
+export type WatchPartySyncReason = 'buffering' | 'offline' | 'disconnected' | 'syncing';
+
+export interface WatchPartySyncSignal {
+  state: WatchPartySyncState;
+  reason: WatchPartySyncReason;
+  userId: string;
+  timeSec: number;
+  createdAtMs: number;
+}
+
+export function getWatchPartySyncedTimestamp(room: WatchPartyRoom | null | undefined): number {
+  if (!room) return Date.now();
+  if (room.updatedAt && typeof room.updatedAt.toMillis === 'function') {
+    return room.updatedAt.toMillis();
+  }
+  if (typeof room.syncedTimestamp === 'number' && Number.isFinite(room.syncedTimestamp) && room.syncedTimestamp > 0) {
+    return room.syncedTimestamp;
+  }
+  return Date.now();
+}
+
+export function normalizeWatchPartyRoom(raw: WatchPartyRoom): WatchPartyRoom {
+  return {
+    ...raw,
+    seasonNumber: sanitizeInt(raw.seasonNumber, 1, 100, 1),
+    episodeNumber: sanitizeInt(raw.episodeNumber, 1, 2000, 1),
+    currentTime: sanitizeSeconds(raw.currentTime),
+    syncedTimestamp: getWatchPartySyncedTimestamp(raw),
+  };
+}
+
+export function formatWatchPartySyncSignal(
+  userId: string,
+  state: WatchPartySyncState,
+  reason: WatchPartySyncReason,
+  timeSec: number
+): string {
+  const safeUid = sanitizeDocId(userId, 'user').slice(0, 64);
+  const safeTime = sanitizeSeconds(timeSec);
+  return `${WP_SYNC_PREFIX}${state}:${reason}:${safeUid}:${safeTime}]`;
+}
+
+export function isWatchPartySyncSignal(text: string | undefined): boolean {
+  return typeof text === 'string' && text.startsWith(WP_SYNC_PREFIX);
+}
+
+export function parseWatchPartySyncSignal(
+  message: WatchPartyMessage
+): WatchPartySyncSignal | null {
+  if (!message || !isWatchPartySyncSignal(message.text)) return null;
+  const match = message.text.match(
+    /^\[WP_SYNC:(waiting|ready):(buffering|offline|disconnected|syncing):([a-zA-Z0-9_-]{1,64}):(\d+(?:\.\d+)?)\]$/
+  );
+  if (!match) return null;
+  const createdAtMs =
+    message.createdAt && typeof message.createdAt.toMillis === 'function'
+      ? message.createdAt.toMillis()
+      : 0;
+  return {
+    state: match[1] as WatchPartySyncState,
+    reason: match[2] as WatchPartySyncReason,
+    userId: message.senderUid || match[3],
+    timeSec: sanitizeSeconds(Number(match[4])),
+    createdAtMs,
+  };
+}
+
 export interface CreateWatchPartyParams {
   seriesId: string;
   seriesTitle: string;
@@ -277,11 +349,12 @@ export async function createWatchPartyRoom(
     // Non-blocking welcome message
   }
 
-  return {
+  return normalizeWatchPartyRoom({
     ...roomData,
+    syncedTimestamp: Date.now(),
     createdAt: null,
     updatedAt: null,
-  };
+  });
 }
 
 export async function joinWatchPartyRoom(
@@ -355,7 +428,7 @@ export async function joinWatchPartyRoom(
     }
   }
 
-  return room;
+  return normalizeWatchPartyRoom(room);
 }
 
 export async function leaveWatchPartyRoom(roomCodeRaw: string): Promise<void> {
@@ -451,7 +524,11 @@ export async function updateWatchPartyPlayback(
     patch.isPlaying = params.isPlaying;
   }
   if (typeof params.currentTime === 'number') {
-    patch.currentTime = sanitizeSeconds(params.currentTime);
+    const cleanTime = sanitizeSeconds(params.currentTime);
+    patch.currentTime = cleanTime;
+    if (typeof params.manualTimestampText !== 'string') {
+      patch.manualTimestampText = formatTimestampMMSS(cleanTime).slice(0, 16);
+    }
   }
   if (params.serverEngine) {
     patch.serverEngine = params.serverEngine;
@@ -465,6 +542,36 @@ export async function updateWatchPartyPlayback(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, `watchParties/${roomCode}`);
   }
+}
+
+export async function updateWatchPartyParticipantHeartbeat(
+  roomCodeRaw: string,
+  reportedTime: number
+): Promise<void> {
+  const roomCode = sanitizeRoomCode(roomCodeRaw);
+  const user = auth.currentUser;
+  if (!user || !isValidRoomCode(roomCode)) return;
+  try {
+    await updateDoc(doc(db, 'watchParties', roomCode, 'participants', user.uid), {
+      reportedTime: sanitizeSeconds(reportedTime),
+      lastSeenAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking heartbeat (will retry on next tick or reconnect)
+  }
+}
+
+export async function sendWatchPartySyncSignal(
+  roomCodeRaw: string,
+  state: WatchPartySyncState,
+  reason: WatchPartySyncReason,
+  currentTime: number
+): Promise<void> {
+  const roomCode = sanitizeRoomCode(roomCodeRaw);
+  const user = auth.currentUser;
+  if (!user || !isValidRoomCode(roomCode)) return;
+  const text = formatWatchPartySyncSignal(user.uid, state, reason, currentTime);
+  await sendWatchPartyMessage(roomCode, text, 'system').catch(() => {});
 }
 
 export async function sendWatchPartyMessage(
@@ -541,7 +648,7 @@ export function subscribeWatchPartyRoom(
         callbacks.onRoom(null);
         return;
       }
-      callbacks.onRoom(snap.data() as WatchPartyRoom);
+      callbacks.onRoom(normalizeWatchPartyRoom(snap.data() as WatchPartyRoom));
     },
     (err) => reportError(err, `watchParties/${roomCode}`)
   );

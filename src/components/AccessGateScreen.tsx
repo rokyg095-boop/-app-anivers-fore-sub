@@ -1,35 +1,51 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Check,
+  CheckCircle2,
   Eye,
   EyeOff,
+  Image as ImageIcon,
   KeyRound,
+  Link2,
+  Loader2,
+  Lock,
   LogIn,
   Mail,
+  Palette,
+  RotateCcw,
+  Upload,
   User as UserIcon,
   UserPlus,
   WifiOff,
-  Lock,
+  X,
 } from 'lucide-react';
 import {
   AccessGateConfig,
   verifyAndUnlockPasscode,
 } from '../utils/accessGate.ts';
 import { useGlobalWallpaperBrightness } from '../utils/wallpaperBrightness.ts';
+import { SITE_STYLES, useSiteStyle } from '../utils/siteStyle.ts';
 import {
-  resolveSiteBackgroundImageUrl,
-  useSiteBackground,
-} from '../utils/siteBackground.ts';
+  AUTH_WALLPAPER_PRESETS,
+  isValidAuthWallpaperUrl,
+  readAuthWallpaperFileAsDataUrl,
+  saveGlobalAuthWallpaper,
+  useAuthWallpaper,
+} from '../utils/authWallpaper.ts';
 import {
+  auth,
   classifyFirebaseAuthError,
   AuthErrorKind,
+  isCapacitorNativePlatform,
+  isVerifiedAdminUser,
   registerWithEmailAccount,
   resolveGoogleRedirectResult,
   signInWithEmailAccount,
   signInWithGoogleWithRedirectFallback,
 } from '../firebase.ts';
 import { BrandLogo } from './BrandLogo.tsx';
-import animeSkyBg from '../assets/images/anime_sky_backdrop_1798711303904.jpg';
+import { TiltedPosterWall } from './TiltedPosterWall.tsx';
 
 interface AccessGateScreenProps {
   gateConfig: AccessGateConfig;
@@ -43,8 +59,19 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
   onUnlocked,
 }) => {
   useGlobalWallpaperBrightness();
-  const [siteBgConfig] = useSiteBackground();
-  const activeGateWallpaper = resolveSiteBackgroundImageUrl(siteBgConfig) || animeSkyBg;
+  const [siteStyleId, setSiteStyleId, siteStyleMeta] = useSiteStyle();
+  const {
+    config: authWallpaper,
+    visuals: authWallpaperVisuals,
+    selectPresetLocal,
+    clearLocalOverride,
+    hasLocalOverride,
+  } = useAuthWallpaper();
+
+  const isAppleTv = siteStyleId === 'apple-tv-glass';
+  const isNeutralGlass = !siteStyleMeta.isLight && siteStyleId !== 'cinema-aura';
+  const isAdminSession = isVerifiedAdminUser(auth.currentUser);
+
   const [mode, setMode] = useState<AuthMode>('signin');
   const [displayName, setDisplayName] = useState<string>('');
   const [email, setEmail] = useState<string>('');
@@ -57,6 +84,37 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [errorKind, setErrorKind] = useState<AuthErrorKind | null>(null);
 
+  // Compact login-screen style & wallpaper popover
+  const [isStylePanelOpen, setIsStylePanelOpen] = useState<boolean>(false);
+  const [adminUrlInput, setAdminUrlInput] = useState<string>('');
+  const [adminBusy, setAdminBusy] = useState<boolean>(false);
+  const [panelNotice, setPanelNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [brokenImageUrl, setBrokenImageUrl] = useState<string | null>(null);
+  const [brokenVideoUrl, setBrokenVideoUrl] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setBrokenVideoUrl(null);
+  }, [authWallpaperVisuals.videoUrl]);
+
+  const isTiltedPosterWall = authWallpaperVisuals.splashBgType === 'poster-wall';
+
+  const effectiveAuthImageUrl =
+    authWallpaperVisuals.imageUrl && authWallpaperVisuals.imageUrl !== brokenImageUrl
+      ? authWallpaperVisuals.imageUrl
+      : null;
+
+  const effectiveAuthVideoUrl =
+    authWallpaperVisuals.splashBgType === 'video' &&
+    authWallpaperVisuals.videoUrl &&
+    isValidAuthWallpaperUrl(authWallpaperVisuals.videoUrl) &&
+    authWallpaperVisuals.videoUrl !== brokenVideoUrl
+      ? authWallpaperVisuals.videoUrl
+      : null;
+
   // Backup invite code state (disabled by default; strictly optional fallback)
   const [showBackupCode, setShowBackupCode] = useState<boolean>(false);
   const [codeInput, setCodeInput] = useState<string>('');
@@ -64,14 +122,19 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
   const [checkingCode, setCheckingCode] = useState<boolean>(false);
 
   useEffect(() => {
+    if (isCapacitorNativePlatform()) return;
     let active = true;
     void resolveGoogleRedirectResult().then((res) => {
       if (!active) return;
       if (res.user) {
+        setRedirectStatusNote(null);
         onUnlocked();
-      } else if (res.error && res.error.kind !== 'cancelled') {
-        setErrorKind(res.error.kind);
-        setErrorMsg(res.error.messageAr);
+      } else if (res.error) {
+        setRedirectStatusNote(null);
+        if (res.error.kind !== 'cancelled') {
+          setErrorKind(res.error.kind);
+          setErrorMsg(res.error.messageAr);
+        }
       }
     });
     return () => {
@@ -91,8 +154,12 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmedEmail = email.trim();
-    if (!trimmedEmail || !trimmedEmail.includes('@')) {
+    const isNativeApp = isCapacitorNativePlatform();
+    const trimmedEmail = isNativeApp ? email.trim().toLowerCase() : email.trim();
+    const isEmailValid = isNativeApp
+      ? /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)
+      : Boolean(trimmedEmail && trimmedEmail.includes('@'));
+    if (!isEmailValid) {
       setErrorKind('credentials');
       setErrorMsg('يرجى إدخال بريد إلكتروني صحيح.');
       return;
@@ -122,12 +189,28 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
   };
 
   const handleGoogleSignIn = async () => {
+    if (isCapacitorNativePlatform()) {
+      clearError();
+      setErrorKind('credentials');
+      setErrorMsg('داخل تطبيق Android يرجى تسجيل الدخول باستخدام البريد الإلكتروني وكلمة المرور مباشرة.');
+      return;
+    }
     setGoogleLoading(true);
     clearError();
     try {
       const result = await signInWithGoogleWithRedirectFallback();
       if (result.redirected) {
-        setRedirectStatusNote('تم حظر النافذة المنبثقة — جاري تحويلك مباشرة لصفحة تسجيل دخول Google...');
+        const noteByReason: Record<string, string> = {
+          mobile: 'جاري تحويلك مباشرة لصفحة تسجيل دخول Google المناسبة للهاتف...',
+          iframe: 'جاري تحويلك لصفحة تسجيل دخول Google بدلاً من النافذة المنبثقة...',
+          'popup-closed': 'تم إغلاق النافذة المنبثقة — جاري التحويل المباشر لصفحة تسجيل دخول Google...',
+          'popup-blocked': 'تم حظر النافذة المنبثقة — جاري تحويلك مباشرة لصفحة تسجيل دخول Google...',
+          unsupported: 'المتصفح الحالي لا يدعم النوافذ المنبثقة — جاري التحويل المباشر إلى Google...',
+        };
+        setRedirectStatusNote(
+          (result.reason && noteByReason[result.reason]) ||
+            'جاري تحويلك مباشرة لصفحة تسجيل دخول Google...'
+        );
         return;
       }
       if (result.user) {
@@ -168,50 +251,367 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
     }
   };
 
+  const handleAdminUrlSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdminSession) return;
+    const trimmed = adminUrlInput.trim();
+    if (!isValidAuthWallpaperUrl(trimmed)) {
+      setPanelNotice({ type: 'error', text: 'يرجى إدخال رابط صورة مباشر وصحيح.' });
+      return;
+    }
+    setAdminBusy(true);
+    setPanelNotice(null);
+    try {
+      const res = await saveGlobalAuthWallpaper({
+        mode: 'url',
+        presetId: authWallpaper.presetId,
+        wallpaperUrl: trimmed,
+        clarityBoost: authWallpaper.clarityBoost,
+      });
+      setPanelNotice({ type: res.ok ? 'success' : 'error', text: res.message });
+      if (res.ok) setAdminUrlInput('');
+    } catch (err) {
+      setPanelNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'تعذّر حفظ رابط خلفية الدخول.',
+      });
+    } finally {
+      setAdminBusy(false);
+    }
+  };
+
+  const handleAdminUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !isAdminSession) return;
+    setAdminBusy(true);
+    setPanelNotice(null);
+    try {
+      const readRes = await readAuthWallpaperFileAsDataUrl(file);
+      if (readRes.ok === false) {
+        setPanelNotice({ type: 'error', text: readRes.error });
+        return;
+      }
+      const res = await saveGlobalAuthWallpaper({
+        mode: 'upload',
+        presetId: authWallpaper.presetId,
+        dataUrl: readRes.dataUrl,
+        clarityBoost: authWallpaper.clarityBoost,
+      });
+      setPanelNotice({ type: res.ok ? 'success' : 'error', text: res.message });
+    } catch (err) {
+      setPanelNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'تعذّر رفع خلفية الدخول.',
+      });
+    } finally {
+      setAdminBusy(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
   const isBusy = submitting || googleLoading || checkingCode;
 
   return (
     <div
-      className="min-h-screen text-white flex items-center justify-center p-4 relative overflow-x-hidden overflow-y-auto"
+      data-site-style={siteStyleId}
+      className={`min-h-screen flex items-center justify-center p-4 relative overflow-x-hidden overflow-y-auto ${
+        siteStyleMeta.isLight ? 'text-neutral-900' : 'text-white'
+      }`}
       style={{
-        background:
-          'linear-gradient(145deg, #1b4692 0%, #2764be 28%, #3b84dc 58%, #4f9df0 82%, #265db2 100%)',
+        background: authWallpaperVisuals.gradient,
+        backgroundColor: '#07070a',
       }}
       dir="rtl"
     >
-      {/* Sharp Unblurred Sky / Global Admin Wallpaper */}
+      {/* Isolated Auth Wallpaper Layer (completely separate from App Wallpaper) */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden" aria-hidden="true">
-        <img
-          src={activeGateWallpaper}
-          alt=""
-          referrerPolicy="no-referrer"
+        {isTiltedPosterWall ? (
+          <TiltedPosterWall />
+        ) : effectiveAuthVideoUrl ? (
+          <video
+            key={effectiveAuthVideoUrl}
+            src={effectiveAuthVideoUrl}
+            poster={effectiveAuthImageUrl || undefined}
+            autoPlay
+            loop
+            muted
+            playsInline
+            onError={() => setBrokenVideoUrl(effectiveAuthVideoUrl)}
+            style={{
+              filter: authWallpaperVisuals.filter,
+            }}
+            className="w-full h-full object-cover opacity-100 transition-opacity duration-300"
+          />
+        ) : (
+          effectiveAuthImageUrl && (
+            <img
+              src={effectiveAuthImageUrl}
+              alt=""
+              referrerPolicy="no-referrer"
+              onError={() => setBrokenImageUrl(effectiveAuthImageUrl)}
+              style={{
+                imageRendering: 'auto',
+                filter: authWallpaperVisuals.filter,
+              }}
+              className="w-full h-full object-cover opacity-100 transition-opacity duration-300"
+            />
+          )
+        )}
+        <div
+          className="absolute inset-0 transition-[background-color] duration-200"
           style={{
-            imageRendering: 'auto',
-            filter: 'var(--aniverse-bg-filter)',
+            backgroundColor:
+              !isTiltedPosterWall && (effectiveAuthVideoUrl || effectiveAuthImageUrl)
+                ? 'rgba(5, 5, 8, 0.28)'
+                : 'rgba(5, 5, 8, 0)',
           }}
-          className="aniverse-global-bg-layer w-full h-full object-cover opacity-100"
         />
-        <div className="aniverse-global-bg-dimmer absolute inset-0 transition-[background-color] duration-200" />
       </div>
 
-      <div className="relative w-full max-w-md glass-modal-panel rounded-[28px] p-6 sm:p-8 space-y-5 my-4">
-        {/* Brand & Header */}
-        <div className="flex flex-col items-center text-center space-y-2.5">
-          <div className="relative">
-            <div className="w-16 h-16 rounded-2xl glass-azure-panel flex items-center justify-center text-white shadow-md">
-              <BrandLogo size="md" />
-            </div>
-          </div>
+      {/* Compact Floating Styles / Auth Wallpaper Trigger */}
+      <div className="fixed top-4 right-4 z-40">
+        <button
+          type="button"
+          onClick={() => {
+            setIsStylePanelOpen((prev) => !prev);
+            setPanelNotice(null);
+          }}
+          className="glass-pill glass-pill-hover rounded-full px-3.5 py-2 text-xs font-bold text-white flex items-center gap-1.5 cursor-pointer transition-all"
+          aria-expanded={isStylePanelOpen}
+          aria-label="الأنماط وخلفية شاشة الدخول"
+        >
+          <Palette className="w-3.5 h-3.5 shrink-0" />
+          <span>الأنماط</span>
+        </button>
 
-          <div className="space-y-1">
-            <h1 className="text-2xl sm:text-3xl font-black text-white tracking-tight drop-shadow-sm">
-              مرحباً بك في AniVerse
-            </h1>
-            <p className="text-xs sm:text-sm text-white/90 leading-relaxed max-w-xs mx-auto">
-              سجّل دخولك بالبريد الإلكتروني أو حساب Google للوصول الفوري وحفظ جلستك تلقائياً.
+        {isStylePanelOpen && (
+          <div
+            className="mt-2 w-[300px] sm:w-[340px] max-w-[calc(100vw-2rem)] max-h-[75vh] overflow-y-auto glass-modal-panel rounded-3xl p-4 space-y-4 text-white"
+            role="dialog"
+            aria-label="إعدادات الأنماط وخلفية شاشة الدخول"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-white/15 pb-2.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <ImageIcon className="w-4 h-4 shrink-0 text-white/85" />
+                <span className="text-xs font-black truncate">الأنماط وخلفية الدخول</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsStylePanelOpen(false)}
+                className="w-7 h-7 rounded-full glass-pill glass-pill-hover flex items-center justify-center cursor-pointer"
+                aria-label="إغلاق القائمة"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Compact Auth Wallpaper Presets (Separate from inside App Wallpaper) */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-white/90">خلفية شاشة الدخول فقط</span>
+                {hasLocalOverride && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      clearLocalOverride();
+                      setPanelNotice({ type: 'success', text: 'تمت العودة للخلفية الافتراضية المشتركة.' });
+                    }}
+                    className="text-[10px] font-bold text-white/75 hover:text-white flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>الافتراضي</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                {AUTH_WALLPAPER_PRESETS.map((preset) => {
+                  const selected =
+                    authWallpaper.mode === 'preset' && authWallpaper.presetId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => {
+                        selectPresetLocal(preset.id);
+                        setPanelNotice({
+                          type: 'success',
+                          text: 'تم تطبيق الخلفية على شاشة الدخول فقط.',
+                        });
+                      }}
+                      className={`text-right rounded-2xl border p-1.5 transition-all cursor-pointer space-y-1.5 ${
+                        selected
+                          ? 'bg-white/20 border-white/80 ring-1 ring-white/50'
+                          : 'bg-white/5 hover:bg-white/12 border-white/15 hover:border-white/35'
+                      }`}
+                    >
+                      <div
+                        className="relative h-12 w-full rounded-xl overflow-hidden border border-white/15"
+                        style={{ background: preset.gradient }}
+                      >
+                        {preset.imageUrl && (
+                          <img
+                            src={preset.imageUrl}
+                            alt={preset.name}
+                            className="w-full h-full object-cover"
+                          />
+                        )}
+                        {selected && (
+                          <span className="absolute top-1 left-1 w-4 h-4 rounded-full bg-white text-neutral-950 flex items-center justify-center">
+                            <Check className="w-2.5 h-2.5" />
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] font-bold text-white/95 truncate px-0.5">
+                        {preset.name}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Admin-only Custom URL / Upload for Auth Wallpaper */}
+            <div className="pt-2.5 border-t border-white/15 space-y-2">
+              <div className="text-[11px] font-bold text-white/85">
+                رابط أو رفع مخصص (للأدمن فقط)
+              </div>
+              {isAdminSession ? (
+                <div className="space-y-2">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleAdminUpload}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={adminBusy}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="w-full py-2 px-3 rounded-full bg-white text-neutral-950 text-[11px] font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                  >
+                    {adminBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="w-3.5 h-3.5" />
+                    )}
+                    <span>رفع صورة وتعميمها للزوار</span>
+                  </button>
+                  <form onSubmit={handleAdminUrlSave} className="flex items-center gap-1.5">
+                    <input
+                      type="url"
+                      dir="ltr"
+                      value={adminUrlInput}
+                      onChange={(e) => setAdminUrlInput(e.target.value)}
+                      placeholder="https://example.com/login-bg.jpg"
+                      className="flex-1 min-w-0 glass-pill rounded-full px-3 py-1.5 text-[11px] text-white placeholder:text-white/50 focus:outline-none focus:border-white/60"
+                    />
+                    <button
+                      type="submit"
+                      disabled={adminBusy}
+                      className="glass-pill glass-pill-hover rounded-full p-1.5 text-white cursor-pointer disabled:opacity-60"
+                      title="حفظ رابط الخلفية"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                    </button>
+                  </form>
+                </div>
+              ) : (
+                <p className="text-[10px] text-white/65 leading-relaxed">
+                  يمكن للزوار اختيار الخلفيات الجاهزة أعلاه بحرية. رفع صورة أو رابط مخصص عام متاح للأدمن من قسم «الأنماط ← خلفية الدخول» بعد تسجيل الدخول.
+                </p>
+              )}
+            </div>
+
+            {/* Compact Site Style Switcher */}
+            <div className="pt-2.5 border-t border-white/15 space-y-2">
+              <div className="text-[11px] font-bold text-white/85">نمط الواجهة</div>
+              <div className="flex flex-wrap gap-1.5">
+                {SITE_STYLES.slice(0, 4).map((style) => {
+                  const active = style.id === siteStyleId;
+                  return (
+                    <button
+                      key={style.id}
+                      type="button"
+                      onClick={() => setSiteStyleId(style.id)}
+                      className={`px-2.5 py-1 rounded-full text-[10px] font-bold border cursor-pointer transition-colors ${
+                        active
+                          ? 'bg-white text-neutral-950 border-white'
+                          : 'bg-white/5 text-white/85 border-white/20 hover:bg-white/15'
+                      }`}
+                    >
+                      {style.name.replace('نمط ', '')}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {panelNotice && (
+              <div
+                className={`p-2 rounded-xl border text-[10px] font-bold flex items-center gap-1.5 ${
+                  panelNotice.type === 'success'
+                    ? 'bg-white/15 border-white/35 text-white'
+                    : 'bg-rose-950/50 border-rose-200/40 text-rose-100'
+                }`}
+              >
+                {panelNotice.type === 'success' ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{panelNotice.text}</span>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Center Stage: Prominent AniVerse+ Showcase (Tilted Poster Wall) + Adaptive Glass Login Card */}
+      <div className="relative z-10 w-full max-w-md my-4 flex flex-col items-center gap-4 sm:gap-5">
+        {isTiltedPosterWall && (
+          <div className="flex flex-col items-center text-center select-none pointer-events-none px-4 mb-1">
+            <div className="relative flex items-center justify-center">
+              <div
+                className="absolute -inset-6 rounded-full blur-3xl opacity-60"
+                style={{
+                  background:
+                    'radial-gradient(circle, rgba(255,215,0,0.22) 0%, rgba(0,162,255,0.18) 50%, rgba(0,0,0,0) 80%)',
+                }}
+                aria-hidden="true"
+              />
+              <div className="relative p-2 bg-black/60 backdrop-blur-md rounded-2xl border border-white/20 shadow-[0_16px_48px_rgba(0,0,0,0.85)]">
+                <BrandLogo size="lg" className="w-44 h-16 sm:w-56 sm:h-20 bg-transparent shadow-none border-0 rounded-xl" />
+              </div>
+            </div>
+            <p className="mt-2.5 text-xs sm:text-sm font-bold text-white/85 drop-shadow-[0_2px_12px_rgba(0,0,0,0.9)] max-w-xs">
+              عالمك المتكامل للأنمي والمسلسلات والأفلام والمانجا
             </p>
           </div>
-        </div>
+        )}
+
+        {/* Main Adaptive Glass Login Card */}
+        <div className="relative w-full glass-modal-panel rounded-[28px] p-6 sm:p-8 space-y-5">
+          {/* Brand & Header */}
+          {!isTiltedPosterWall && (
+            <div className="flex flex-col items-center text-center space-y-2.5">
+              <div className="relative">
+                <div className="w-16 h-16 rounded-2xl glass-azure-panel flex items-center justify-center text-white shadow-md">
+                  <BrandLogo size="md" />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <h1 className="text-2xl sm:text-3xl font-black text-white tracking-tight drop-shadow-sm">
+                  مرحباً بك في AniVerse
+                </h1>
+                <p className="text-xs sm:text-sm text-white/85 leading-relaxed max-w-xs mx-auto">
+                  سجّل دخولك بالبريد الإلكتروني أو حساب Google للوصول الفوري وحفظ جلستك تلقائياً.
+                </p>
+              </div>
+            </div>
+          )}
 
         {/* Mode Switcher */}
         <div className="grid grid-cols-2 gap-1.5 p-1 rounded-full glass-pill">
@@ -224,7 +624,9 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
             }}
             className={`py-2 px-3 rounded-full text-xs font-black transition-all cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 ${
               mode === 'signin'
-                ? 'bg-white text-[#1b3268] shadow-sm'
+                ? isNeutralGlass
+                  ? 'bg-white text-neutral-950 shadow-sm'
+                  : 'bg-white text-[#1b3268] shadow-sm'
                 : 'text-white/90 hover:text-white'
             }`}
           >
@@ -240,7 +642,9 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
             }}
             className={`py-2 px-3 rounded-full text-xs font-black transition-all cursor-pointer whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 ${
               mode === 'signup'
-                ? 'bg-white text-[#1b3268] shadow-sm'
+                ? isNeutralGlass
+                  ? 'bg-white text-neutral-950 shadow-sm'
+                  : 'bg-white text-[#1b3268] shadow-sm'
                 : 'text-white/90 hover:text-white'
             }`}
           >
@@ -254,7 +658,11 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
           type="button"
           onClick={handleGoogleSignIn}
           disabled={isBusy}
-          className="w-full py-3 px-4 rounded-full bg-white hover:bg-sky-50 text-[#1b3268] font-black text-sm shadow-sm transition-all cursor-pointer active:scale-[0.99] disabled:opacity-60 flex items-center justify-center gap-2.5 whitespace-nowrap shrink-0"
+          className={`w-full py-3 px-4 rounded-full bg-white font-black text-sm shadow-sm transition-all cursor-pointer active:scale-[0.99] disabled:opacity-60 flex items-center justify-center gap-2.5 whitespace-nowrap shrink-0 ${
+            isNeutralGlass
+              ? 'hover:bg-white/90 text-neutral-950'
+              : 'hover:bg-white/90 text-[#1b3268]'
+          }`}
         >
           <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
             <path
@@ -278,10 +686,10 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
         </button>
 
         {/* Divider */}
-        <div className="flex items-center gap-3 text-[11px] font-bold text-white/80">
-          <div className="flex-1 h-px bg-white/25" />
+        <div className="flex items-center gap-3 text-[11px] font-bold text-white/75">
+          <div className="flex-1 h-px bg-white/20" />
           <span className="whitespace-nowrap shrink-0">أو عبر البريد الإلكتروني</span>
-          <div className="flex-1 h-px bg-white/25" />
+          <div className="flex-1 h-px bg-white/20" />
         </div>
 
         {/* Email / Password Form */}
@@ -289,7 +697,7 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
           {mode === 'signup' && (
             <div className="space-y-1">
               <label className="text-xs font-bold text-white/95 flex items-center gap-1.5">
-                <UserIcon className="w-3.5 h-3.5 text-sky-100 shrink-0" />
+                <UserIcon className="w-3.5 h-3.5 text-white/80 shrink-0" />
                 <span>الاسم (اختياري):</span>
               </label>
               <input
@@ -302,14 +710,14 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
                 placeholder="مثال: أحمد"
                 maxLength={60}
                 autoComplete="name"
-                className="glass-pill w-full rounded-full py-2.5 px-4 text-sm text-white placeholder:text-white/60 focus:outline-none focus:border-white/75 transition-colors"
+                className="glass-pill w-full rounded-full py-2.5 px-4 text-sm text-white placeholder:text-white/55 focus:outline-none focus:border-white/75 transition-colors"
               />
             </div>
           )}
 
           <div className="space-y-1">
             <label className="text-xs font-bold text-white/95 flex items-center gap-1.5">
-              <Mail className="w-3.5 h-3.5 text-sky-100 shrink-0" />
+              <Mail className="w-3.5 h-3.5 text-white/80 shrink-0" />
               <span>البريد الإلكتروني:</span>
             </label>
             <input
@@ -323,13 +731,13 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
               autoComplete="email"
               dir="ltr"
               required
-              className="glass-pill w-full rounded-full py-2.5 px-4 text-sm text-white placeholder:text-white/60 focus:outline-none focus:border-white/75 transition-colors text-left"
+              className="glass-pill w-full rounded-full py-2.5 px-4 text-sm text-white placeholder:text-white/55 focus:outline-none focus:border-white/75 transition-colors text-left"
             />
           </div>
 
           <div className="space-y-1">
             <label className="text-xs font-bold text-white/95 flex items-center gap-1.5">
-              <Lock className="w-3.5 h-3.5 text-sky-100 shrink-0" />
+              <Lock className="w-3.5 h-3.5 text-white/80 shrink-0" />
               <span>كلمة المرور:</span>
             </label>
             <div className="relative">
@@ -345,7 +753,7 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
                 dir="ltr"
                 minLength={6}
                 required
-                className="glass-pill w-full rounded-full py-2.5 pr-4 pl-11 text-sm text-white placeholder:text-white/60 focus:outline-none focus:border-white/75 transition-colors text-left"
+                className="glass-pill w-full rounded-full py-2.5 pr-4 pl-11 text-sm text-white placeholder:text-white/55 focus:outline-none focus:border-white/75 transition-colors text-left"
               />
               <button
                 type="button"
@@ -359,7 +767,13 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
           </div>
 
           {redirectStatusNote && (
-            <div className="p-3 rounded-2xl border bg-sky-950/40 border-sky-200/50 text-sky-50 text-xs font-bold text-center">
+            <div
+              className={`p-3 rounded-2xl border text-xs font-bold text-center ${
+                isAppleTv
+                  ? 'bg-white/10 border-white/25 text-white'
+                  : 'bg-white/10 border-white/30 text-white'
+              }`}
+            >
               {redirectStatusNote}
             </div>
           )}
@@ -369,14 +783,14 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
               role="alert"
               className={`p-3 rounded-2xl border text-xs font-bold flex items-start gap-2.5 leading-relaxed ${
                 errorKind === 'network'
-                  ? 'bg-sky-950/45 border-sky-200/50 text-sky-50'
+                  ? 'bg-white/10 border-white/30 text-white'
                   : errorKind === 'credentials'
                   ? 'bg-rose-950/45 border-rose-200/50 text-rose-50'
                   : 'bg-amber-950/45 border-amber-200/55 text-amber-50'
               }`}
             >
               {errorKind === 'network' ? (
-                <WifiOff className="w-4 h-4 shrink-0 mt-0.5 text-sky-200" />
+                <WifiOff className="w-4 h-4 shrink-0 mt-0.5 text-white/85" />
               ) : (
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-200" />
               )}
@@ -419,7 +833,7 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
 
         {/* Optional Backup Invite Code (disabled by default; strictly secondary) */}
         {gateConfig.enabled && (
-          <div className="pt-3 border-t border-white/25 space-y-3">
+          <div className="pt-3 border-t border-white/20 space-y-3">
             <button
               type="button"
               onClick={() => {
@@ -445,7 +859,7 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
                     placeholder="رمز الدعوة الاحتياطي"
                     autoComplete="off"
                     dir="ltr"
-                    className="glass-pill w-full rounded-full py-2.5 px-10 text-center text-sm font-mono tracking-widest text-white placeholder:text-white/60 placeholder:tracking-normal focus:outline-none focus:border-white/75"
+                    className="glass-pill w-full rounded-full py-2.5 px-10 text-center text-sm font-mono tracking-widest text-white placeholder:text-white/55 placeholder:tracking-normal focus:outline-none focus:border-white/75"
                   />
                   <button
                     type="button"
@@ -466,6 +880,7 @@ export const AccessGateScreen: React.FC<AccessGateScreenProps> = ({
             )}
           </div>
         )}
+        </div>
       </div>
     </div>
   );

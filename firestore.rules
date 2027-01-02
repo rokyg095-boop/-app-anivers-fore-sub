@@ -28,11 +28,25 @@ service cloud.firestore {
       return isSignedIn() && request.auth.token.email_verified == true;
     }
 
+    function isConfigEmailAdmin() {
+      return exists(/databases/$(database)/documents/config/admins)
+        && get(/databases/$(database)/documents/config/admins).data.emails is list
+        && request.auth.token.email is string
+        && (request.auth.token.email.lower() in get(/databases/$(database)/documents/config/admins).data.emails);
+    }
+
     function isAdmin() {
       return isVerifiedUser() && (
-        request.auth.token.email == 'rokyg095@gmail.com'
+        (request.auth.token.email is string && request.auth.token.email.lower() == 'rokyg095@gmail.com')
         || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        || isConfigEmailAdmin()
       );
+    }
+
+    function isSafeUrlOrEmpty(url) {
+      return url is string
+        && url.size() <= 1000
+        && (url == '' || url.matches('^https?://.*') || url.matches('^/.*'));
     }
 
     // Validation Blueprint: EpisodeSource
@@ -64,10 +78,8 @@ service cloud.firestore {
         && data.episodeId.size() >= 1
         && data.episodeId.size() <= 128
         && data.episodeId == episodeId
-        && data.driveLink is string
-        && data.driveLink.size() <= 1000
-        && data.videoUrl is string
-        && data.videoUrl.size() <= 1000
+        && isSafeUrlOrEmpty(data.driveLink)
+        && isSafeUrlOrEmpty(data.videoUrl)
         && (!('accountLabel' in data) || (data.accountLabel is string && data.accountLabel.size() <= 120))
         && (!('backupDriveLinks' in data) || (
           data.backupDriveLinks is list
@@ -262,6 +274,68 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Validation Blueprint: AuthWallpaper
+    function isValidAuthWallpaper(data, settingId) {
+      return data.keys().hasAll([
+          'settingId',
+          'mode',
+          'presetId',
+          'wallpaperUrl',
+          'clarityBoost',
+          'splashBgType',
+          'splashVideoUrl',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'settingId',
+          'mode',
+          'presetId',
+          'wallpaperUrl',
+          'clarityBoost',
+          'splashBgType',
+          'splashVideoUrl',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.settingId is string
+        && data.settingId.size() >= 1
+        && data.settingId.size() <= 64
+        && data.settingId == 'authWallpaper'
+        && settingId == 'authWallpaper'
+        && data.mode is string
+        && data.mode.size() >= 1
+        && data.mode.size() <= 16
+        && (data.mode == 'preset' || data.mode == 'url' || data.mode == 'upload')
+        && data.presetId is string
+        && data.presetId.size() >= 1
+        && data.presetId.size() <= 32
+        && (data.presetId == 'obsidian'
+          || data.presetId == 'graphite-mist'
+          || data.presetId == 'cinema-charcoal'
+          || data.presetId == 'anime-sky'
+          || data.presetId == 'deep-midnight')
+        && isSafeUrlOrEmpty(data.wallpaperUrl)
+        && data.clarityBoost is bool
+        && data.splashBgType is string
+        && data.splashBgType.size() >= 1
+        && data.splashBgType.size() <= 16
+        && (data.splashBgType == 'image' || data.splashBgType == 'video' || data.splashBgType == 'poster-wall')
+        && isSafeUrlOrEmpty(data.splashVideoUrl)
+        && data.isPublic is bool
+        && data.isPublic == true
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Validation Blueprint: AdminUser
     function isValidAdminUser(data, userId) {
       return data.keys().hasAll(['uid', 'role', 'createdAt'])
@@ -275,6 +349,115 @@ service cloud.firestore {
         && data.role.size() <= 20
         && data.role == 'admin'
         && data.createdAt is timestamp;
+    }
+
+    // Validation Blueprint: AdminEmailRegistry (/config/admins)
+    function isValidAdminEmailRegistry(data, configId) {
+      return data.keys().hasAll([
+          'configId',
+          'primaryEmail',
+          'emails',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'configId',
+          'primaryEmail',
+          'emails',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.configId is string
+        && data.configId == 'admins'
+        && configId == 'admins'
+        && data.primaryEmail is string
+        && data.primaryEmail == 'rokyg095@gmail.com'
+        && data.emails is list
+        && data.emails.size() >= 1
+        && data.emails.size() <= 50
+        && 'rokyg095@gmail.com' in data.emails
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: GlobalWallpapers (/siteSettings/globalWallpapers)
+    function isValidGlobalWallpapers(data, settingId) {
+      return data.keys().hasAll([
+          'settingId',
+          'unifiedMode',
+          'unifiedPresetId',
+          'unifiedUrl',
+          'unifiedClarityBoost',
+          'providerWallpapers',
+          'watchDefaultMode',
+          'watchDefaultPresetId',
+          'watchDefaultUrl',
+          'watchDefaultDimLevel',
+          'watchWorkWallpapers',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'settingId',
+          'unifiedMode',
+          'unifiedPresetId',
+          'unifiedUrl',
+          'unifiedClarityBoost',
+          'providerWallpapers',
+          'watchDefaultMode',
+          'watchDefaultPresetId',
+          'watchDefaultUrl',
+          'watchDefaultDimLevel',
+          'watchWorkWallpapers',
+          'isPublic',
+          'updatedByUid',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.settingId is string
+        && data.settingId == 'globalWallpapers'
+        && settingId == 'globalWallpapers'
+        && data.unifiedMode is string
+        && (data.unifiedMode == 'preset' || data.unifiedMode == 'url' || data.unifiedMode == 'upload')
+        && data.unifiedPresetId is string
+        && (data.unifiedPresetId == 'default'
+          || data.unifiedPresetId == 'anime-sky'
+          || data.unifiedPresetId == 'deep-navy'
+          || data.unifiedPresetId == 'aurora-azure'
+          || data.unifiedPresetId == 'twilight-blue')
+        && isSafeUrlOrEmpty(data.unifiedUrl)
+        && data.unifiedClarityBoost is bool
+        && data.providerWallpapers is map
+        && data.providerWallpapers.size() <= 30
+        && data.watchDefaultMode is string
+        && (data.watchDefaultMode == 'default' || data.watchDefaultMode == 'preset' || data.watchDefaultMode == 'url' || data.watchDefaultMode == 'upload')
+        && data.watchDefaultPresetId is string
+        && (data.watchDefaultPresetId == 'apple-glass-default'
+          || data.watchDefaultPresetId == 'obsidian-cinema'
+          || data.watchDefaultPresetId == 'charcoal-velvet'
+          || data.watchDefaultPresetId == 'anime-sky')
+        && isSafeUrlOrEmpty(data.watchDefaultUrl)
+        && data.watchDefaultDimLevel is int
+        && data.watchDefaultDimLevel >= 0
+        && data.watchDefaultDimLevel <= 85
+        && data.watchWorkWallpapers is map
+        && data.watchWorkWallpapers.size() <= 150
+        && data.isPublic is bool
+        && data.isPublic == true
+        && data.updatedByUid is string
+        && data.updatedByUid.size() >= 1
+        && data.updatedByUid.size() <= 128
+        && data.updatedByUid == request.auth.uid
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     // Public catalog streaming links (readable by all visitors; writable ONLY by verified admins)
@@ -347,10 +530,12 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(workId);
     }
 
-    // Site global settings (accessGate & globalAppearance; writable ONLY by verified admins)
+    // Site global settings (accessGate, globalAppearance, authWallpaper, globalWallpapers; writable ONLY by verified admins)
     match /siteSettings/{settingId} {
-      allow get: if (settingId == 'accessGate' || settingId == 'globalAppearance')
-        && (isAdmin() || resource == null || existing().isPublic == true);
+      allow get: if (settingId == 'accessGate' && isAdmin())
+        || (settingId == 'globalAppearance' && (isAdmin() || resource == null || existing().isPublic == true))
+        || (settingId == 'authWallpaper' && (isAdmin() || resource == null || existing().isPublic == true))
+        || (settingId == 'globalWallpapers' && (isAdmin() || resource == null || existing().isPublic == true));
       allow list: if false;
 
       allow create: if isAdmin()
@@ -358,6 +543,8 @@ service cloud.firestore {
         && (
           (settingId == 'accessGate' && isValidAccessGate(incoming(), settingId))
           || (settingId == 'globalAppearance' && isValidGlobalAppearance(incoming(), settingId))
+          || (settingId == 'authWallpaper' && isValidAuthWallpaper(incoming(), settingId))
+          || (settingId == 'globalWallpapers' && isValidGlobalWallpapers(incoming(), settingId))
         )
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -387,9 +574,68 @@ service cloud.firestore {
               'updatedAt'
             ])
           )
+          || (
+            settingId == 'authWallpaper'
+            && isValidAuthWallpaper(incoming(), settingId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'mode',
+              'presetId',
+              'wallpaperUrl',
+              'clarityBoost',
+              'splashBgType',
+              'splashVideoUrl',
+              'updatedByUid',
+              'updatedAt'
+            ])
+          )
+          || (
+            settingId == 'globalWallpapers'
+            && isValidGlobalWallpapers(incoming(), settingId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'unifiedMode',
+              'unifiedPresetId',
+              'unifiedUrl',
+              'unifiedClarityBoost',
+              'providerWallpapers',
+              'watchDefaultMode',
+              'watchDefaultPresetId',
+              'watchDefaultUrl',
+              'watchDefaultDimLevel',
+              'watchWorkWallpapers',
+              'updatedByUid',
+              'updatedAt'
+            ])
+          )
         );
 
-      allow delete: if isAdmin() && (settingId == 'accessGate' || settingId == 'globalAppearance');
+      allow delete: if isAdmin() && (settingId == 'accessGate' || settingId == 'globalAppearance' || settingId == 'authWallpaper' || settingId == 'globalWallpapers');
+    }
+
+    // Protected dynamic admin email registry (strictly admin-only read/write, owner email immutable)
+    match /config/{configId} {
+      allow get: if isValidId(configId) && configId == 'admins' && isAdmin();
+      allow list: if false;
+
+      allow create: if isAdmin()
+        && isValidId(configId)
+        && configId == 'admins'
+        && isValidAdminEmailRegistry(incoming(), configId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(configId)
+        && configId == 'admins'
+        && isValidAdminEmailRegistry(incoming(), configId)
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'emails',
+          'updatedByUid',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
     }
 
     // Validation Blueprint: CatalogOverride
@@ -825,7 +1071,11 @@ service cloud.firestore {
         allow get: if isVerifiedUser()
           && isValidId(roomCode)
           && isValidId(userId)
-          && exists(/databases/$(database)/documents/watchParties/$(roomCode));
+          && (
+            userId == request.auth.uid
+            || isAdmin()
+            || exists(/databases/$(database)/documents/watchParties/$(roomCode)/participants/$(request.auth.uid))
+          );
 
         allow list: if isVerifiedUser()
           && resource.data.roomCode == roomCode

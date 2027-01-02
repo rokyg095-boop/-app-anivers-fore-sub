@@ -8,6 +8,14 @@ import {
   GLOBAL_WALLPAPER_UPDATED_EVENT,
   StoredGlobalWallpaperState,
 } from './wallpaperBrightness.ts';
+import {
+  getCachedGlobalWallpapersState,
+  GLOBAL_WALLPAPERS_CACHE_KEY,
+  GLOBAL_WALLPAPERS_CHANGED_EVENT,
+  GlobalWallpapersState,
+  saveGlobalUnifiedWallpaper,
+  subscribeGlobalWallpapersLive,
+} from './globalWallpapers.ts';
 
 export type SiteBackgroundMode = 'preset' | 'upload' | 'url';
 
@@ -40,11 +48,10 @@ export interface SiteBackgroundPreset {
 export const SITE_BACKGROUND_PRESETS: SiteBackgroundPreset[] = [
   {
     id: 'default',
-    name: 'الأزرق الزجاجي الافتراضي',
-    description: 'سماء الأنمي بدقتها الأصلية الكاملة بدون أي غبش خلف البطاقات الزجاجية.',
+    name: 'الأوبسيديان الزجاجي الافتراضي',
+    description: 'خلفية داكنة متكيّفة وموحّدة للجميع بدون لون أزرق ثابت، مصممة للزجاج الشفاف في كل الشاشات.',
     gradient:
-      'linear-gradient(145deg, #1b4692 0%, #2764be 28%, #3b84dc 58%, #4f9df0 82%, #265db2 100%)',
-    imageUrl: animeSkyBg,
+      'radial-gradient(circle at 20% 0%, rgba(255, 255, 255, 0.06) 0%, transparent 48%), radial-gradient(circle at 85% 95%, rgba(255, 255, 255, 0.04) 0%, transparent 45%), linear-gradient(180deg, #0b0b0f 0%, #07070a 52%, #050508 100%)',
     overlayClass: '',
     blurClass: 'blur-0',
     opacityClass: 'opacity-100',
@@ -100,7 +107,7 @@ export const DEFAULT_SITE_BACKGROUND: SiteBackgroundConfig = {
   updatedAtMs: 0,
 };
 
-const STORAGE_KEY = 'aniverse_site_bg_v1';
+const STORAGE_KEY = 'aniverse_site_bg_v2';
 export const SITE_BACKGROUND_CHANGED_EVENT = 'aniverse:site-background-changed';
 const MAX_LOCALSTORAGE_DATA_URL_CHARS = 3_000_000; // Store lossless Data URLs up to ~2.2MB in localStorage
 const MAX_UPLOAD_BYTES = 12 * 1024 * 1024; // Up to 12MB original files without any canvas re-encoding
@@ -225,18 +232,31 @@ export interface SaveBackgroundResult {
 
 export function resolveEffectiveSiteBackground(
   localConfig: SiteBackgroundConfig,
-  globalState: StoredGlobalWallpaperState = getSavedGlobalWallpaperState()
+  globalState: StoredGlobalWallpaperState = getSavedGlobalWallpaperState(),
+  sharedWallpapers: GlobalWallpapersState = getCachedGlobalWallpapersState()
 ): SiteBackgroundConfig {
+  // 1) Shared GlobalWallpapers doc (admin unified wallpaper synced for ALL users via Firestore + server)
+  if (
+    sharedWallpapers.updatedAtMs > 0 ||
+    sharedWallpapers.unifiedMode !== 'preset' ||
+    sharedWallpapers.unifiedPresetId !== 'default' ||
+    sharedWallpapers.unifiedClarityBoost
+  ) {
+    return {
+      mode: sharedWallpapers.unifiedMode,
+      presetId: sharedWallpapers.unifiedPresetId,
+      customUrl: sharedWallpapers.unifiedUrl,
+      clarityBoost: sharedWallpapers.unifiedClarityBoost,
+      updatedAtMs: sharedWallpapers.updatedAtMs,
+    };
+  }
+
+  // 2) Legacy globalAppearance wallpaper URL fallback
   const hasGlobalUrl = Boolean(globalState.wallpaperUrl);
   const localTs = localConfig.updatedAtMs || 0;
   const globalTs = globalState.updatedAtMs || 0;
 
-  // Admin's global wallpaper applies to everyone unless the visitor explicitly chose a newer personal wallpaper
-  const useGlobalWallpaper =
-    hasGlobalUrl &&
-    (globalTs >= localTs || (localConfig.mode === 'preset' && localConfig.presetId === 'default'));
-
-  if (useGlobalWallpaper) {
+  if (hasGlobalUrl && globalTs > 0 && globalTs >= localTs) {
     return {
       mode: 'url',
       presetId: 'anime-sky',
@@ -255,6 +275,30 @@ export function resolveEffectiveSiteBackground(
       typeof localConfig.clarityBoost === 'boolean'
         ? localConfig.clarityBoost
         : globalState.wallpaperClarityBoost,
+  };
+}
+
+export async function saveUnifiedGlobalSiteBackground(payload: {
+  mode: 'preset' | 'url' | 'upload' | 'reset' | 'clarity-only';
+  presetId?: SiteBackgroundPresetId;
+  url?: string;
+  dataUrl?: string;
+  clarityBoost?: boolean;
+}): Promise<{ ok: boolean; config: SiteBackgroundConfig; error?: string }> {
+  const res = await saveGlobalUnifiedWallpaper(payload);
+  const effective = resolveEffectiveSiteBackground(
+    getSavedSiteBackground(),
+    getSavedGlobalWallpaperState(),
+    res.state
+  );
+  if (res.ok) {
+    applySiteBackgroundCssVar(effective);
+    applyWallpaperBrightnessCss(getSavedWallpaperBrightness(), Boolean(effective.clarityBoost));
+  }
+  return {
+    ok: res.ok,
+    config: effective,
+    error: res.error,
   };
 }
 
@@ -418,6 +462,9 @@ export function useSiteBackground(): [
   const [globalState, setGlobalState] = useState<StoredGlobalWallpaperState>(() =>
     getSavedGlobalWallpaperState()
   );
+  const [sharedWallpapers, setSharedWallpapers] = useState<GlobalWallpapersState>(() =>
+    getCachedGlobalWallpapersState()
+  );
 
   // Hydrate oversized lossless IndexedDB wallpaper when referenced from localStorage
   useEffect(() => {
@@ -435,7 +482,11 @@ export function useSiteBackground(): [
     }
   }, [localConfig.mode, localConfig.customUrl]);
 
-  const effectiveConfig = resolveEffectiveSiteBackground(localConfig, globalState);
+  const effectiveConfig = resolveEffectiveSiteBackground(
+    localConfig,
+    globalState,
+    sharedWallpapers
+  );
 
   useEffect(() => {
     applySiteBackgroundCssVar(effectiveConfig);
@@ -446,6 +497,7 @@ export function useSiteBackground(): [
   }, [effectiveConfig]);
 
   useEffect(() => {
+    const unsubLive = subscribeGlobalWallpapersLive();
     const onChanged = (e: Event) => {
       const custom = e as CustomEvent<SiteBackgroundConfig>;
       if (custom.detail) {
@@ -462,6 +514,14 @@ export function useSiteBackground(): [
         setGlobalState(getSavedGlobalWallpaperState());
       }
     };
+    const onSharedWallpapersChanged = (e: Event) => {
+      const custom = e as CustomEvent<GlobalWallpapersState | undefined>;
+      if (custom.detail) {
+        setSharedWallpapers(custom.detail);
+      } else {
+        setSharedWallpapers(getCachedGlobalWallpapersState());
+      }
+    };
     const onStorage = (e: StorageEvent) => {
       if (e.key === STORAGE_KEY) {
         setLocalConfig(getSavedSiteBackground());
@@ -469,13 +529,19 @@ export function useSiteBackground(): [
       if (e.key === GLOBAL_WALLPAPER_STORAGE_KEY) {
         setGlobalState(getSavedGlobalWallpaperState());
       }
+      if (e.key === GLOBAL_WALLPAPERS_CACHE_KEY) {
+        setSharedWallpapers(getCachedGlobalWallpapersState());
+      }
     };
     window.addEventListener(SITE_BACKGROUND_CHANGED_EVENT, onChanged);
     window.addEventListener(GLOBAL_WALLPAPER_UPDATED_EVENT, onGlobalChanged);
+    window.addEventListener(GLOBAL_WALLPAPERS_CHANGED_EVENT, onSharedWallpapersChanged);
     window.addEventListener('storage', onStorage);
     return () => {
+      unsubLive();
       window.removeEventListener(SITE_BACKGROUND_CHANGED_EVENT, onChanged);
       window.removeEventListener(GLOBAL_WALLPAPER_UPDATED_EVENT, onGlobalChanged);
+      window.removeEventListener(GLOBAL_WALLPAPERS_CHANGED_EVENT, onSharedWallpapersChanged);
       window.removeEventListener('storage', onStorage);
     };
   }, []);

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Play,
   Plus,
@@ -15,15 +15,36 @@ import { isEpisodeAvailableForWatch } from '../config/nexstream.ts';
 import { useFavorites } from '../utils/favorites.ts';
 import { SiteStyleId } from '../utils/siteStyle.ts';
 import { HeroSection } from './HeroSection.tsx';
+import { AppleTvHeroCarousel } from './AppleTvHeroCarousel.tsx';
 import { BrandLogo } from './BrandLogo.tsx';
 import { WatchHistoryItem } from '../utils/watchHistory.ts';
 
 import { HomeFilterId } from './Navbar.tsx';
+import { TmdbBatchTrailerEntry } from '../utils/tmdbMetadata.ts';
+import { useSeriesSeasonBadge } from '../utils/seriesSeasonBadge.ts';
+
+const StyledSeasonEpisodeText: React.FC<{ series: DubSeries; className?: string }> = ({
+  series,
+  className = '',
+}) => {
+  const badge = useSeriesSeasonBadge(series);
+  return (
+    <span
+      className={`${className} ${badge.isLoading ? 'opacity-70 animate-pulse' : ''}`}
+    >
+      {badge.text}
+    </span>
+  );
+};
 
 interface StyledHeroShowcaseProps {
   styleId: SiteStyleId;
   featuredWorks: DubSeries[];
   allWorks?: DubSeries[];
+  trailersMap?: Record<string, TmdbBatchTrailerEntry>;
+  providerKey?: string | null;
+  providerLabel?: string | null;
+  isLoading?: boolean;
   comics: Comic[];
   watchHistory?: WatchHistoryItem[];
   activeHomeFilter?: HomeFilterId;
@@ -69,6 +90,10 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
   styleId,
   featuredWorks,
   allWorks,
+  trailersMap,
+  providerKey = null,
+  providerLabel = null,
+  isLoading = false,
   comics,
   watchHistory,
   activeHomeFilter,
@@ -84,6 +109,10 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
 }) => {
   const { isFavorite, toggleFavorite } = useFavorites();
   const [activeIdx, setActiveIdx] = useState<number>(0);
+
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [providerKey, featuredWorks]);
 
   const orderedWorks = useMemo(() => {
     const priorityIds = [
@@ -127,6 +156,20 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
     );
   }
 
+  if (styleId === 'apple-tv-glass') {
+    return (
+      <AppleTvHeroCarousel
+        key={`hero-provider-${providerKey || 'all'}`}
+        works={orderedWorks}
+        trailersMap={trailersMap}
+        isLoading={isLoading}
+        providerLabel={providerLabel}
+        onSelectMedia={onSelectMedia}
+        onPlayMedia={onPlayMedia}
+      />
+    );
+  }
+
   const total = orderedWorks.length;
   if (total === 0) return null;
 
@@ -152,10 +195,11 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
   if (styleId === 'spiderverse-stage') {
     const previewStrip = orderedWorks.slice(0, 6);
     return (
-      <section className="relative w-full overflow-hidden border-b border-white/25 pt-16 lg:pt-20">
+      <section className="relative w-full overflow-hidden border-b border-white/25 pt-[calc(3.25rem+env(safe-area-inset-top))] lg:pt-20">
         {/* Soft Blue Glass Atmosphere */}
         <div className="absolute inset-0 pointer-events-none overflow-hidden">
           <img
+            key={`sv-bg-${activeWork.id}`}
             src={artSrc}
             alt=""
             aria-hidden="true"
@@ -174,11 +218,10 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                 <span aria-hidden="true">·</span>
                 <span className="text-white tabular-nums whitespace-nowrap shrink-0">★ {activeWork.rating}</span>
                 <span aria-hidden="true">·</span>
-                <span className="text-white/90 tabular-nums whitespace-nowrap shrink-0">
-                  {activeWork.seasons.length}{' '}
-                  {activeWork.seasons.length === 1 ? 'موسم' : 'مواسم'} · {activeWork.episodesCount}{' '}
-                  حلقة
-                </span>
+                <StyledSeasonEpisodeText
+                  series={activeWork}
+                  className="text-white/90 tabular-nums whitespace-nowrap shrink-0"
+                />
               </div>
 
               <h1 className="text-3xl sm:text-5xl lg:text-6xl font-black text-white tracking-tight leading-[1.12] [text-wrap:balance] drop-shadow-sm">
@@ -239,6 +282,7 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                 />
                 <div className="relative w-full h-full rounded-3xl overflow-hidden border-2 border-white/55 shadow-[0_24px_60px_rgba(14,42,106,0.35)] -rotate-2 group-hover:rotate-0 transition-transform duration-300">
                   <img
+                    key={`sv-poster-${activeWork.id}`}
                     src={artSrc}
                     alt={activeWork.title}
                     className="w-full h-full object-cover"
@@ -319,7 +363,7 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
     const continueWatchingWorks = orderedWorks.slice(0, 6);
 
     return (
-      <section className="relative w-full overflow-hidden border-b border-white/25 pt-20 lg:pt-24 pb-10">
+      <section className="relative w-full overflow-hidden border-b border-white/25 pt-[calc(3.5rem+env(safe-area-inset-top))] lg:pt-24 pb-10">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
           {/* 3D Perspective Showcase Row: Wing Cards Flanking Prominent Center Card */}
           <div
@@ -420,9 +464,10 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                       <span className="px-2 py-0.5 rounded-full bg-white/95 text-[#2e58b8] font-black tabular-nums whitespace-nowrap shrink-0">
                         ★ {work.rating}
                       </span>
-                      <span className="text-white/95 drop-shadow whitespace-nowrap shrink-0">
-                        {work.seasons.length} مواسم · {work.episodesCount} حلقة
-                      </span>
+                      <StyledSeasonEpisodeText
+                        series={work}
+                        className="text-white/95 drop-shadow whitespace-nowrap shrink-0"
+                      />
                     </div>
 
                     {/* Centered Bottom Title + Harmonized Blue Glass & White Buttons */}
@@ -531,7 +576,7 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
                       {work.title}
                     </div>
                     <div className="text-[11px] text-white/85 line-clamp-1 whitespace-nowrap">
-                      {ep ? `الحلقة ${ep.episodeNumber}` : `${work.episodesCount} حلقة`}
+                      {ep ? `الحلقة ${ep.episodeNumber}` : <StyledSeasonEpisodeText series={work} />}
                     </div>
                   </button>
                 );
@@ -549,7 +594,7 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
   if (styleId === 'oli-studio') {
     const fanOffsets = [-2, -1, 0, 1, 2];
     return (
-      <section className="relative w-full overflow-hidden border-b border-white/25 pt-20 lg:pt-24 pb-12">
+      <section className="relative w-full overflow-hidden border-b border-white/25 pt-[calc(3.5rem+env(safe-area-inset-top))] lg:pt-24 pb-12">
         <div
           aria-hidden="true"
           className="absolute inset-0 pointer-events-none bg-gradient-to-b from-[#1f4ea0]/35 via-[#3074ce]/20 to-transparent"
@@ -670,7 +715,7 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
   // =========================================================================
   if (styleId === 'aurora-glass') {
     return (
-      <section className="relative w-full overflow-hidden border-b border-white/25 pt-20 lg:pt-24 pb-10">
+      <section className="relative w-full overflow-hidden border-b border-white/25 pt-[calc(3.5rem+env(safe-area-inset-top))] lg:pt-24 pb-10">
         <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="rounded-[28px] glass-window p-5 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
             <div className="lg:col-span-7 text-right space-y-4">
@@ -750,12 +795,13 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
   // =========================================================================
   if (styleId === 'cyber-neon') {
     return (
-      <section className="relative w-full overflow-hidden border-b border-white/25 pt-20 lg:pt-24 pb-10">
+      <section className="relative w-full overflow-hidden border-b border-white/25 pt-[calc(3.5rem+env(safe-area-inset-top))] lg:pt-24 pb-10">
         <div className="relative z-10 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="rounded-[28px] glass-indigo-panel p-5 sm:p-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
             <div className="lg:col-span-7 text-right space-y-4">
               <div className="text-xs font-mono font-bold text-sky-100 tracking-wide whitespace-nowrap">
-                {getCategoryLabel(activeWork)} · ★ {activeWork.rating} · {activeWork.episodesCount} حلقة
+                {getCategoryLabel(activeWork)} · ★ {activeWork.rating} ·{' '}
+                <StyledSeasonEpisodeText series={activeWork} />
               </div>
               <h1 className="text-3xl sm:text-5xl font-black text-white leading-tight drop-shadow-sm">
                 {activeWork.title}
@@ -833,9 +879,7 @@ export const StyledHeroShowcase: React.FC<StyledHeroShowcaseProps> = ({
               <span aria-hidden="true">·</span>
               <span className="text-emerald-700 tabular-nums">★ {activeWork.rating}</span>
               <span aria-hidden="true">·</span>
-              <span className="text-neutral-600">
-                {activeWork.seasons.length} مواسم · {activeWork.episodesCount} حلقة
-              </span>
+              <StyledSeasonEpisodeText series={activeWork} className="text-neutral-600" />
             </div>
 
             <h1 className="text-3xl sm:text-5xl font-black text-neutral-950 leading-tight">

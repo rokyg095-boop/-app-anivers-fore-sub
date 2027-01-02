@@ -25,7 +25,10 @@ import {
   KeyRound,
   Eye,
   EyeOff,
-  Sun
+  Sun,
+  Users,
+  UserPlus,
+  Crown
 } from 'lucide-react';
 import { ALL_MEDIA_WORKS } from '../data/mockData.ts';
 import {
@@ -53,11 +56,19 @@ import {
 import { User } from 'firebase/auth';
 import {
   ADMIN_EMAIL,
+  ADMIN_EMAILS_CHANGED_EVENT,
   isVerifiedAdminUser,
   signInWithGoogleAdmin,
   signOutAdmin,
   subscribeAuthState,
+  verifyServerAdminSession,
 } from '../firebase.ts';
+import {
+  addAdminEmailToRegistry,
+  fetchAdminEmailsList,
+  PRIMARY_ADMIN_EMAIL,
+  removeAdminEmailFromRegistry,
+} from '../utils/adminRegistry.ts';
 import {
   CUSTOM_WORKS_UPDATED_EVENT,
   formatCloudErrorMessage,
@@ -96,6 +107,13 @@ import {
   isValidBackgroundImageUrl,
   readOriginalImageFileAsDataUrl,
 } from '../utils/siteBackground.ts';
+import {
+  SplashBgType,
+  isValidAuthWallpaperUrl,
+  isValidSplashVideoUrl,
+  saveGlobalAuthWallpaper,
+  useAuthWallpaper,
+} from '../utils/authWallpaper.ts';
 import animeSkyBg from '../assets/images/anime_sky_backdrop_1798711303904.jpg';
 
 interface AdminMediaDashboardProps {
@@ -124,7 +142,7 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
   const [englishVttInput, setEnglishVttInput] = useState<string>('/subtitles/english.vtt');
   const [customTracks, setCustomTracks] = useState<SubtitleTrack[]>([]);
   const [activeTab, setActiveTab] = useState<
-    'editor' | 'catalog' | 'episodes' | 'overview' | 'backup' | 'appearance' | 'security'
+    'editor' | 'catalog' | 'episodes' | 'overview' | 'backup' | 'appearance' | 'security' | 'admins'
   >('editor');
   const [saveToast, setSaveToast] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -170,6 +188,33 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
     text: string;
   } | null>(null);
 
+  // Splash / Auth screen background (static image vs MP4 video)
+  const { config: authSplashConfig } = useAuthWallpaper();
+  const [splashBgTypeInput, setSplashBgTypeInput] = useState<SplashBgType>(
+    () => authSplashConfig.splashBgType
+  );
+  const [splashImageInput, setSplashImageInput] = useState<string>(
+    () => (authSplashConfig.mode === 'url' ? authSplashConfig.wallpaperUrl : '')
+  );
+  const [splashVideoInput, setSplashVideoInput] = useState<string>(
+    () => authSplashConfig.splashVideoUrl || ''
+  );
+  const [savingSplashBg, setSavingSplashBg] = useState<boolean>(false);
+  const [splashBgFeedback, setSplashBgFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Admins management state
+  const [adminEmails, setAdminEmails] = useState<string[]>([PRIMARY_ADMIN_EMAIL]);
+  const [loadingAdmins, setLoadingAdmins] = useState<boolean>(false);
+  const [savingAdmins, setSavingAdmins] = useState<boolean>(false);
+  const [newAdminEmailInput, setNewAdminEmailInput] = useState<string>('');
+  const [adminsFeedback, setAdminsFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const backupFileInputRef = useRef<HTMLInputElement>(null);
   const adminWallpaperFileRef = useRef<HTMLInputElement>(null);
@@ -179,14 +224,21 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
     window.addEventListener(SOURCES_UPDATED_EVENT, handleUpdate);
     window.addEventListener(CUSTOM_WORKS_UPDATED_EVENT, handleUpdate);
     window.addEventListener(CATALOG_OVERRIDES_UPDATED_EVENT, handleUpdate);
+    window.addEventListener(ADMIN_EMAILS_CHANGED_EVENT, handleUpdate);
     const unsubAuth = subscribeAuthState((user, ready) => {
       setAuthUser(user);
       setAuthReady(ready);
+      if (user) {
+        void verifyServerAdminSession(user).then(() => {
+          setVersionTick((v) => v + 1);
+        });
+      }
     });
     return () => {
       window.removeEventListener(SOURCES_UPDATED_EVENT, handleUpdate);
       window.removeEventListener(CUSTOM_WORKS_UPDATED_EVENT, handleUpdate);
       window.removeEventListener(CATALOG_OVERRIDES_UPDATED_EVENT, handleUpdate);
+      window.removeEventListener(ADMIN_EMAILS_CHANGED_EVENT, handleUpdate);
       unsubAuth();
     };
   }, []);
@@ -222,10 +274,23 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
         .catch(() => {
           // Keep cached brightness & wallpaper safely
         });
+      setSplashBgFeedback(null);
+      setSplashBgTypeInput(authSplashConfig.splashBgType);
+      setSplashImageInput(authSplashConfig.mode === 'url' ? authSplashConfig.wallpaperUrl : '');
+      setSplashVideoInput(authSplashConfig.splashVideoUrl || '');
     } else if (!isOpen) {
       applyWallpaperBrightnessCss(getSavedWallpaperBrightness());
     }
-  }, [isOpen, initialSeriesId, initialEpisodeId, authUser]);
+  }, [
+    isOpen,
+    initialSeriesId,
+    initialEpisodeId,
+    authUser,
+    authSplashConfig.splashBgType,
+    authSplashConfig.mode,
+    authSplashConfig.wallpaperUrl,
+    authSplashConfig.splashVideoUrl,
+  ]);
 
   const dynamicAnimeWorks = getEffectiveWorksByCategory('anime');
   const dynamicMovieWorks = getEffectiveWorksByCategory('movie');
@@ -353,8 +418,8 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
     setAuthError(null);
     try {
       const user = await signInWithGoogleAdmin();
-      if (isVerifiedAdminUser(user)) {
-        setSaveToast('تم تسجيل الدخول بحساب المالك! يمكنك المزامنة يدوياً أو حفظ أعمالك الآن.');
+      if (await verifyServerAdminSession(user)) {
+        setSaveToast('تم تسجيل الدخول بحساب مشرف معتمد! يمكنك المزامنة وحفظ الإعدادات الآن.');
         setTimeout(() => setSaveToast(null), 4500);
       }
     } catch (err) {
@@ -669,7 +734,7 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
               <div className="flex items-center gap-2 text-amber-300 font-bold">
                 <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" />
                 <span>
-                  أنت مسجل بحساب ({authUser.email})، لكن الحفظ في سحابة Firebase مخصص لحساب المشرف ({ADMIN_EMAIL}).
+                  أنت مسجل بحساب ({authUser.email})، لكن الحفظ في سحابة Firebase مخصص لحسابات المشرفين المعتمدين ({ADMIN_EMAIL} ومن تمت إضافتهم).
                 </span>
               </div>
               <button
@@ -686,7 +751,7 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
               <div className="flex items-center gap-2 text-blue-300 font-bold">
                 <Cloud className="w-4 h-4 shrink-0 text-blue-400" />
                 <span>
-                  سجّل الدخول بحساب Google ({ADMIN_EMAIL}) لتفعيل الحفظ السحابي الدائم في Firebase للأبد.
+                  سجّل الدخول بحساب Google المعتمد كمشرف لتفعيل الحفظ السحابي الدائم في Firebase.
                 </span>
               </div>
               <button
@@ -794,6 +859,27 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
           >
             <Lock className="w-4 h-4" />
             <span>رمز الدخول</span>
+          </button>
+
+          <button
+            onClick={() => {
+              setActiveTab('admins');
+              setAdminsFeedback(null);
+              if (isVerifiedAdminUser(authUser)) {
+                setLoadingAdmins(true);
+                void fetchAdminEmailsList()
+                  .then((list) => setAdminEmails(list))
+                  .finally(() => setLoadingAdmins(false));
+              }
+            }}
+            className={`py-3 px-3.5 border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+              activeTab === 'admins'
+                ? 'border-emerald-400 text-emerald-400'
+                : 'border-transparent text-neutral-400 hover:text-white'
+            }`}
+          >
+            <Users className="w-4 h-4" />
+            <span>إدارة المشرفين</span>
           </button>
         </div>
 
@@ -1486,7 +1572,7 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
               {!isVerifiedAdminUser(authUser) ? (
                 <div className="p-4 rounded-xl bg-amber-950/30 border border-amber-500/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <span>
-                    لتعديل الخلفية العامة أو سطوعها وتعميمهما على جميع الزوار، يرجى تسجيل الدخول بحساب المالك ({ADMIN_EMAIL}) أولاً.
+                    لتعديل الخلفية العامة أو سطوعها وتعميمهما على جميع الزوار، يرجى تسجيل الدخول بحساب مشرف معتمد أولاً.
                   </span>
                   <button
                     type="button"
@@ -1494,7 +1580,7 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
                     disabled={authLoading}
                     className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 font-black text-xs cursor-pointer whitespace-nowrap shrink-0"
                   >
-                    {authLoading ? 'جاري الفتح...' : 'تسجيل دخول المالك (Google)'}
+                    {authLoading ? 'جاري الفتح...' : 'تسجيل دخول المشرف (Google)'}
                   </button>
                 </div>
               ) : (
@@ -1870,6 +1956,175 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Splash / Login Screen Background Type (Static Image vs MP4 Video vs Tilted Poster Wall) */}
+                <div className="space-y-4 bg-neutral-950 p-4 rounded-2xl border border-neutral-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-sm font-bold text-white">
+                        خلفية شاشة البداية / تسجيل الدخول (صورة ثابتة أو فيديو أو جدار بوسترات)
+                      </h4>
+                      <p className="text-[11px] text-neutral-400 mt-0.5 leading-relaxed">
+                        اختر بين الصورة الثابتة الحالية أو تشغيل فيديو MP4 أو تفعيل شبكة البوسترات المائلة (Tilted Poster Wall).
+                      </p>
+                    </div>
+
+                    <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-neutral-900 border border-neutral-700">
+                      <button
+                        type="button"
+                        disabled={savingSplashBg}
+                        onClick={() => {
+                          setSplashBgTypeInput('image');
+                          setSplashBgFeedback(null);
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-black transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          splashBgTypeInput === 'image'
+                            ? 'bg-sky-500 text-white shadow'
+                            : 'text-neutral-300 hover:text-white'
+                        }`}
+                      >
+                        صورة ثابتة
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingSplashBg}
+                        onClick={() => {
+                          setSplashBgTypeInput('video');
+                          setSplashBgFeedback(null);
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-black transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          splashBgTypeInput === 'video'
+                            ? 'bg-sky-500 text-white shadow'
+                            : 'text-neutral-300 hover:text-white'
+                        }`}
+                      >
+                        فيديو
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingSplashBg}
+                        onClick={() => {
+                          setSplashBgTypeInput('poster-wall');
+                          setSplashBgFeedback(null);
+                        }}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-black transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                          splashBgTypeInput === 'poster-wall'
+                            ? 'bg-sky-500 text-white shadow'
+                            : 'text-neutral-300 hover:text-white'
+                        }`}
+                      >
+                        Tilted Poster Wall
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-3">
+                    <div className="space-y-1">
+                      <label className="text-xs font-bold text-neutral-300 block">
+                        رابط الصورة الثابتة لشاشة البداية:
+                      </label>
+                      <input
+                        type="url"
+                        dir="ltr"
+                        value={splashImageInput}
+                        onChange={(e) => {
+                          setSplashImageInput(e.target.value);
+                          setSplashBgFeedback(null);
+                        }}
+                        placeholder="https://example.com/login-wallpaper.jpg"
+                        className="w-full bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-sky-500"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-xs font-bold text-neutral-300 block">
+                        رابط الفيديو (MP4 — اختياري):
+                      </label>
+                      <input
+                        type="url"
+                        dir="ltr"
+                        value={splashVideoInput}
+                        onChange={(e) => {
+                          setSplashVideoInput(e.target.value);
+                          setSplashBgFeedback(null);
+                        }}
+                        placeholder="https://example.com/splash-loop.mp4"
+                        className="w-full bg-neutral-900 border border-neutral-700 rounded-xl px-3 py-2 text-xs text-white placeholder:text-neutral-500 focus:outline-none focus:border-sky-500"
+                      />
+                    </div>
+                  </div>
+
+                  {splashBgFeedback && (
+                    <div
+                      className={`p-3 rounded-xl border text-xs font-bold ${
+                        splashBgFeedback.type === 'success'
+                          ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                          : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
+                      }`}
+                    >
+                      {splashBgFeedback.text}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={savingSplashBg}
+                      onClick={async () => {
+                        const cleanImg = splashImageInput.trim();
+                        const cleanVideo = splashVideoInput.trim();
+                        if (cleanImg && !isValidAuthWallpaperUrl(cleanImg)) {
+                          setSplashBgFeedback({
+                            type: 'error',
+                            text: 'رابط الصورة الثابتة غير صالح.',
+                          });
+                          return;
+                        }
+                        if (cleanVideo && !isValidSplashVideoUrl(cleanVideo)) {
+                          setSplashBgFeedback({
+                            type: 'error',
+                            text: 'يرجى إدخال رابط فيديو MP4 مباشر وصحيح (https:// أو http://).',
+                          });
+                          return;
+                        }
+                        setSavingSplashBg(true);
+                        setSplashBgFeedback(null);
+                        try {
+                          const res = await saveGlobalAuthWallpaper({
+                            mode: 'splash-media',
+                            splashBgType: splashBgTypeInput,
+                            splashVideoUrl: cleanVideo,
+                            wallpaperUrl: cleanImg,
+                          });
+                          setSplashBgFeedback({
+                            type: res.ok ? 'success' : 'error',
+                            text: res.message,
+                          });
+                          if (res.ok) {
+                            setSaveToast(res.message);
+                            setTimeout(() => setSaveToast(null), 4500);
+                          }
+                        } catch (err) {
+                          setSplashBgFeedback({
+                            type: 'error',
+                            text:
+                              err instanceof Error
+                                ? err.message
+                                : 'تعذر حفظ إعدادات خلفية البداية.',
+                          });
+                        } finally {
+                          setSavingSplashBg(false);
+                        }
+                      }}
+                      className="px-5 py-2.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-lg transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      <Save className="w-4 h-4 shrink-0" />
+                      <span>
+                        {savingSplashBg ? 'جاري الحفظ...' : 'حفظ خلفية شاشة البداية للجميع'}
+                      </span>
+                    </button>
+                  </div>
+                </div>
                 </div>
               )}
             </div>
@@ -1907,7 +2162,7 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
               {!isVerifiedAdminUser(authUser) ? (
                 <div className="p-4 rounded-xl bg-amber-950/30 border border-amber-500/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <span>
-                    لتغيير رمز الدخول أو إيقاف/تشغيل القفل في السحابة، يرجى تسجيل الدخول بحساب المالك ({ADMIN_EMAIL}) أولاً.
+                    لتغيير رمز الدخول أو إيقاف/تشغيل القفل في السحابة، يرجى تسجيل الدخول بحساب مشرف معتمد أولاً.
                   </span>
                   <button
                     type="button"
@@ -1915,7 +2170,7 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
                     disabled={authLoading}
                     className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 font-black text-xs cursor-pointer shrink-0"
                   >
-                    {authLoading ? 'جاري الفتح...' : 'تسجيل دخول المالك (Google)'}
+                    {authLoading ? 'جاري الفتح...' : 'تسجيل دخول المشرف (Google)'}
                   </button>
                 </div>
               ) : (
@@ -2037,6 +2292,191 @@ export const AdminMediaDashboard: React.FC<AdminMediaDashboardProps> = ({
                     </button>
                   </div>
                 </form>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'admins' && (
+            <div className="space-y-5">
+              <div className="p-4 rounded-2xl bg-neutral-950 border border-neutral-800 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Users className="w-4 h-4 text-emerald-400" />
+                    <h3 className="text-sm font-bold text-white">
+                      إدارة المشرفين (Admins)
+                    </h3>
+                  </div>
+
+                  <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    {adminEmails.length} {adminEmails.length === 1 ? 'مشرف' : 'مشرفين'}
+                  </span>
+                </div>
+
+                <p className="text-xs text-neutral-400 leading-relaxed">
+                  أضف بريد أي مشرف جديد لمنحه صلاحيات التعديل وإدارة الخلفيات والأعمال فور تسجيل دخوله، مع بقاء المشرف الأساسي دائماً وغير قابل للحذف.
+                </p>
+              </div>
+
+              {!isVerifiedAdminUser(authUser) ? (
+                <div className="p-4 rounded-xl bg-amber-950/30 border border-amber-500/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <span>
+                    لإدارة قائمة المشرفين في السحابة، يرجى تسجيل الدخول بحساب مشرف معتمد أولاً.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleGoogleLogin}
+                    disabled={authLoading}
+                    className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 font-black text-xs cursor-pointer shrink-0"
+                  >
+                    {authLoading ? 'جاري الفتح...' : 'تسجيل الدخول (Google)'}
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-4 bg-neutral-950 p-4 rounded-2xl border border-neutral-800">
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      setSavingAdmins(true);
+                      setAdminsFeedback(null);
+                      try {
+                        const updatedList = await addAdminEmailToRegistry(newAdminEmailInput);
+                        setAdminEmails(updatedList);
+                        setNewAdminEmailInput('');
+                        setAdminsFeedback({
+                          type: 'success',
+                          text: 'تمت إضافة المشرف الجديد وتفعيل صلاحياته بنجاح!',
+                        });
+                        setSaveToast('تمت إضافة المشرف الجديد بنجاح!');
+                        setTimeout(() => setSaveToast(null), 4000);
+                      } catch (err) {
+                        setAdminsFeedback({
+                          type: 'error',
+                          text: err instanceof Error ? err.message : 'تعذّرت إضافة المشرف.',
+                        });
+                      } finally {
+                        setSavingAdmins(false);
+                      }
+                    }}
+                    className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2"
+                  >
+                    <input
+                      type="email"
+                      dir="ltr"
+                      value={newAdminEmailInput}
+                      onChange={(e) => {
+                        setNewAdminEmailInput(e.target.value);
+                        setAdminsFeedback(null);
+                      }}
+                      placeholder="new-admin@gmail.com"
+                      required
+                      className="flex-1 min-w-0 bg-neutral-900 border border-neutral-700 rounded-xl px-3.5 py-2.5 text-xs font-mono text-white placeholder:text-neutral-500 focus:outline-none focus:border-emerald-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingAdmins || !newAdminEmailInput.trim()}
+                      className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 shadow"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                      <span>{savingAdmins ? 'جاري الإضافة...' : 'إضافة مشرف'}</span>
+                    </button>
+                  </form>
+
+                  {adminsFeedback && (
+                    <div
+                      className={`p-3 rounded-xl border text-xs font-bold ${
+                        adminsFeedback.type === 'success'
+                          ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-300'
+                          : 'bg-rose-950/50 border-rose-500/40 text-rose-300'
+                      }`}
+                    >
+                      {adminsFeedback.text}
+                    </div>
+                  )}
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs text-neutral-400">
+                      <span className="font-bold text-neutral-200">قائمة المشرفين المعتمدين:</span>
+                      <button
+                        type="button"
+                        disabled={loadingAdmins || savingAdmins}
+                        onClick={() => {
+                          setLoadingAdmins(true);
+                          setAdminsFeedback(null);
+                          void fetchAdminEmailsList()
+                            .then((list) => setAdminEmails(list))
+                            .finally(() => setLoadingAdmins(false));
+                        }}
+                        className="text-[11px] text-neutral-300 hover:text-white flex items-center gap-1 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${loadingAdmins ? 'animate-spin' : ''}`} />
+                        <span>تحديث</span>
+                      </button>
+                    </div>
+
+                    <div className="space-y-2">
+                      {adminEmails.map((email) => {
+                        const isPrimary = email === PRIMARY_ADMIN_EMAIL;
+                        return (
+                          <div
+                            key={email}
+                            className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-neutral-900 border border-neutral-800"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              {isPrimary ? (
+                                <Crown className="w-4 h-4 text-amber-400 shrink-0" />
+                              ) : (
+                                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                              )}
+                              <span dir="ltr" className="text-xs font-mono text-white truncate">
+                                {email}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0">
+                              {isPrimary ? (
+                                <span className="px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[11px] font-bold flex items-center gap-1">
+                                  <Lock className="w-3 h-3" />
+                                  <span>المشرف الأساسي (دائم)</span>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={savingAdmins}
+                                  onClick={async () => {
+                                    setSavingAdmins(true);
+                                    setAdminsFeedback(null);
+                                    try {
+                                      const updated = await removeAdminEmailFromRegistry(email);
+                                      setAdminEmails(updated);
+                                      setAdminsFeedback({
+                                        type: 'success',
+                                        text: `تمت إزالة (${email}) من قائمة المشرفين.`,
+                                      });
+                                    } catch (err) {
+                                      setAdminsFeedback({
+                                        type: 'error',
+                                        text:
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'تعذّر حذف المشرف.',
+                                      });
+                                    } finally {
+                                      setSavingAdmins(false);
+                                    }
+                                  }}
+                                  className="px-3 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/35 text-rose-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>حذف</span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
               )}
             </div>
           )}

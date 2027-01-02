@@ -1,5 +1,6 @@
 import type { DubEpisode, DubSeries } from '../data/mockData.ts';
 import { isEpisodeDetectedAsMerged } from './catalogOverrides.ts';
+import { auth, isVerifiedAdminUser } from '../firebase.ts';
 
 export interface TmdbCastMember {
   id: number;
@@ -69,6 +70,7 @@ export interface TmdbWorkEnrichment {
   releaseDate?: string;
   genres?: string[];
   seasonsCount?: number;
+  episodesCount?: number;
   cast?: TmdbCastMember[];
   sourcesUsed?: Array<'tmdb' | 'omdb' | 'jikan' | 'tvmaze' | 'kitsu'>;
   externalRatings?: TmdbExternalRatings;
@@ -133,16 +135,26 @@ export interface ComicEnrichmentResult {
   tags?: string[];
 }
 
+export const TMDB_WORK_ENRICHED_EVENT = 'aniverse_tmdb_work_enriched';
+
 const TMDB_CLIENT_CACHE_KEY = 'aniverse_tmdb_client_cache_v3';
+const TMDB_SEASON_COUNTS_CACHE_KEY = 'aniverse_tmdb_season_counts_v1';
 const TMDB_CUSTOM_MAP_KEY = 'aniverse_tmdb_custom_map_v1';
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+const SEASON_COUNTS_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface CachedEntry {
   expiresAt: number;
   data: TmdbWorkEnrichment;
 }
 
+interface CachedSeasonCountsEntry {
+  updatedAt: number;
+  counts: Record<number, number>;
+}
+
 const memoryCache = new Map<string, CachedEntry>();
+const seasonCountsMemoryCache = new Map<string, CachedSeasonCountsEntry>();
 const inFlightRequests = new Map<string, Promise<TmdbWorkEnrichment | null>>();
 
 function readStorageCache(): Record<string, CachedEntry> {
@@ -164,6 +176,203 @@ function writeStorageCache(cacheObj: Record<string, CachedEntry>): void {
   } catch {
     // Ignore quota limits cleanly
   }
+}
+
+function readSeasonCountsStorage(): Record<string, CachedSeasonCountsEntry> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(TMDB_SEASON_COUNTS_CACHE_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, CachedSeasonCountsEntry>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSeasonCountsStorage(cacheObj: Record<string, CachedSeasonCountsEntry>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const entries = Object.entries(cacheObj).slice(-250);
+    localStorage.setItem(TMDB_SEASON_COUNTS_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch {
+    // Ignore quota limits cleanly
+  }
+}
+
+function getSeasonCountCacheKeys(seriesId: string, tmdbId?: number): string[] {
+  const keys: string[] = [];
+  if (seriesId && seriesId.trim()) keys.push(`id:${seriesId.trim()}`);
+  if (tmdbId && Number.isInteger(tmdbId) && tmdbId > 0) keys.push(`tmdb:${tmdbId}`);
+  return keys;
+}
+
+export function getCachedSeasonEpisodeCounts(
+  seriesId: string,
+  tmdbId?: number
+): Record<number, number> {
+  const merged: Record<number, number> = {};
+  if (typeof window === 'undefined') return merged;
+
+  const keys = getSeasonCountCacheKeys(seriesId, tmdbId);
+  if (keys.length === 0) return merged;
+
+  const now = Date.now();
+  const applyEntry = (entry?: CachedSeasonCountsEntry | null) => {
+    if (!entry || !entry.counts || typeof entry.counts !== 'object') return;
+    if (now - Number(entry.updatedAt || 0) > SEASON_COUNTS_TTL_MS) return;
+    for (const [sStr, cVal] of Object.entries(entry.counts)) {
+      const sNum = Number(sStr);
+      const count = Number(cVal);
+      if (Number.isInteger(sNum) && sNum > 0 && Number.isFinite(count) && count >= 0) {
+        merged[sNum] = count;
+      }
+    }
+  };
+
+  const storage = readSeasonCountsStorage();
+  for (const key of keys) {
+    applyEntry(storage[key]);
+    applyEntry(seasonCountsMemoryCache.get(key));
+  }
+
+  return merged;
+}
+
+export function cacheSeasonEpisodeCount(
+  seriesId: string,
+  seasonNumber: number,
+  episodeCount: number,
+  tmdbId?: number
+): void {
+  const sNum = Math.round(Number(seasonNumber));
+  const count = Math.round(Number(episodeCount));
+  if (!Number.isInteger(sNum) || sNum <= 0 || !Number.isFinite(count) || count < 0) return;
+
+  const keys = getSeasonCountCacheKeys(seriesId, tmdbId);
+  if (keys.length === 0) return;
+
+  const now = Date.now();
+  const storage = readSeasonCountsStorage();
+
+  for (const key of keys) {
+    const existing = seasonCountsMemoryCache.get(key) || storage[key];
+    const nextEntry: CachedSeasonCountsEntry = {
+      updatedAt: now,
+      counts: {
+        ...(existing?.counts || {}),
+        [sNum]: count,
+      },
+    };
+    seasonCountsMemoryCache.set(key, nextEntry);
+    storage[key] = nextEntry;
+  }
+
+  writeSeasonCountsStorage(storage);
+}
+
+export function getCachedTmdbSeasonEnrichment(
+  seriesId: string,
+  seasonNumber: number,
+  tmdbId?: number
+): TmdbWorkEnrichment | null {
+  if (typeof window === 'undefined') return null;
+  const safeSeason = Math.max(1, Math.round(seasonNumber || 1));
+  const now = Date.now();
+
+  if (seriesId) {
+    const cacheKey = `${seriesId}::s${safeSeason}`;
+    const mem = memoryCache.get(cacheKey);
+    if (mem && mem.expiresAt > now && mem.data?.found) {
+      return mem.data;
+    }
+    const stored = readStorageCache()[cacheKey];
+    if (stored && stored.expiresAt > now && stored.data?.found) {
+      memoryCache.set(cacheKey, stored);
+      return stored.data;
+    }
+  }
+
+  if (tmdbId) {
+    for (const [k, v] of memoryCache.entries()) {
+      if (
+        k.endsWith(`::s${safeSeason}`) &&
+        v.expiresAt > now &&
+        v.data?.found &&
+        v.data.tmdbId === tmdbId
+      ) {
+        return v.data;
+      }
+    }
+    const storage = readStorageCache();
+    for (const [k, entry] of Object.entries(storage)) {
+      if (
+        k.endsWith(`::s${safeSeason}`) &&
+        entry?.expiresAt > now &&
+        entry?.data?.found &&
+        entry.data.tmdbId === tmdbId
+      ) {
+        return entry.data;
+      }
+    }
+  }
+
+  return null;
+}
+
+export function getCachedTmdbWorkEnrichment(
+  seriesId: string,
+  tmdbId?: number
+): TmdbWorkEnrichment | null {
+  if (typeof window === 'undefined') return null;
+
+  // 1. Direct memory cache check
+  if (seriesId) {
+    const memDirect = memoryCache.get(`${seriesId}::s1`);
+    if (memDirect && memDirect.expiresAt > Date.now() && memDirect.data?.found) {
+      return memDirect.data;
+    }
+    for (const [k, v] of memoryCache.entries()) {
+      if (k.startsWith(`${seriesId}::`) && v.expiresAt > Date.now() && v.data?.found) {
+        return v.data;
+      }
+    }
+  }
+
+  if (tmdbId) {
+    for (const [, v] of memoryCache.entries()) {
+      if (v.data?.tmdbId === tmdbId && v.expiresAt > Date.now() && v.data?.found) {
+        return v.data;
+      }
+    }
+  }
+
+  // 2. Storage cache check
+  try {
+    const storage = readStorageCache();
+    if (seriesId && storage[`${seriesId}::s1`]?.data?.found) {
+      const entry = storage[`${seriesId}::s1`];
+      if (entry.expiresAt > Date.now()) {
+        memoryCache.set(`${seriesId}::s1`, entry);
+        return entry.data;
+      }
+    }
+    for (const [k, entry] of Object.entries(storage)) {
+      if (!entry?.data?.found) continue;
+      if (entry.expiresAt <= Date.now()) continue;
+      if (seriesId && k.startsWith(`${seriesId}::`)) {
+        return entry.data;
+      }
+      if (tmdbId && entry.data.tmdbId === tmdbId) {
+        return entry.data;
+      }
+    }
+  } catch {
+    // Ignore storage issues
+  }
+
+  return null;
 }
 
 export function getSavedTmdbMapping(
@@ -207,15 +416,27 @@ export async function saveTmdbWorkMapping(
       for (const k of memoryCache.keys()) {
         if (k.startsWith(`${seriesId}::`)) memoryCache.delete(k);
       }
+      seasonCountsMemoryCache.delete(`id:${seriesId}`);
+      const scStorage = readSeasonCountsStorage();
+      if (scStorage[`id:${seriesId}`]) {
+        delete scStorage[`id:${seriesId}`];
+        writeSeasonCountsStorage(scStorage);
+      }
     } catch {
       // ignore storage errors
     }
   }
 
   try {
+    const user = auth.currentUser;
+    if (!user || !isVerifiedAdminUser(user)) return;
+    const idToken = await user.getIdToken();
     await fetch('/api/tmdb/mapping', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
       body: JSON.stringify({ seriesId, tmdbId, mediaType, title }),
     });
   } catch {
@@ -319,6 +540,36 @@ export async function fetchTmdbEnrichmentForWork(
       const allStored = readStorageCache();
       allStored[cacheKey] = entry;
       writeStorageCache(allStored);
+
+      if (data.mediaType !== 'movie' && Array.isArray(data.episodes)) {
+        const epsInSeason = data.episodes.filter(
+          (ep) => Number(ep.seasonNumber || safeSeason) === safeSeason
+        );
+        const seasonEpCount = epsInSeason.length > 0 ? epsInSeason.length : data.episodes.length;
+        if (seasonEpCount > 0) {
+          cacheSeasonEpisodeCount(
+            series.id,
+            safeSeason,
+            seasonEpCount,
+            data.tmdbId || effectiveTmdbId
+          );
+        }
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent(TMDB_WORK_ENRICHED_EVENT, {
+            detail: {
+              seriesId: series.id,
+              tmdbId: data.tmdbId,
+              seasonNumber: safeSeason,
+              seasonsCount: data.seasonsCount,
+              episodesCount: data.episodesCount,
+            },
+          })
+        );
+      }
+
       return data;
     } catch {
       return null;
@@ -679,4 +930,138 @@ export async function fetchArchiveItemDetails(
   }
 }
 
+export interface TmdbTrailerInfo {
+  key: string;
+  name: string;
+  type: string;
+  official: boolean;
+  embedUrl: string;
+}
+
+export interface TmdbVideoPreview {
+  ok: boolean;
+  configured: boolean;
+  tmdbId?: number;
+  mediaType?: 'tv' | 'movie';
+  trailer: TmdbTrailerInfo | null;
+  backdrops: string[];
+}
+
+const videosMemoryCache = new Map<string, TmdbVideoPreview>();
+
+export async function fetchTmdbVideosForWork(options: {
+  tmdbId?: number;
+  mediaType: 'tv' | 'movie';
+  title?: string;
+  originalTitle?: string;
+}): Promise<TmdbVideoPreview | null> {
+  const key = `${options.mediaType}:${options.tmdbId || (options.originalTitle || options.title || '').toLowerCase()}`;
+  if (videosMemoryCache.has(key)) {
+    return videosMemoryCache.get(key) || null;
+  }
+  try {
+    const params = new URLSearchParams({ mediaType: options.mediaType });
+    if (options.tmdbId && options.tmdbId > 0) params.set('id', String(options.tmdbId));
+    if (options.title?.trim()) params.set('title', options.title.trim());
+    if (options.originalTitle?.trim()) params.set('originalTitle', options.originalTitle.trim());
+
+    const res = await fetch(`/api/tmdb/videos?${params.toString()}`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as TmdbVideoPreview;
+    if (data?.ok) {
+      videosMemoryCache.set(key, data);
+      return data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export interface TmdbBatchTrailerItem {
+  key: string;
+  tmdbId?: number;
+  mediaType: 'tv' | 'movie';
+  title?: string;
+  originalTitle?: string;
+}
+
+export interface TmdbBatchTrailerEntry {
+  tmdbId?: number;
+  trailer: TmdbTrailerInfo | null;
+  backdrops: string[];
+  savedAt?: number;
+}
+
+const TRAILERS_BATCH_STORAGE_KEY = 'aniverse_tv_trailers_cache_v1';
+const TRAILERS_BATCH_TTL_MS = 6 * 60 * 60 * 1000;
+
+export function readCachedTrailersMap(): Record<string, TmdbBatchTrailerEntry> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(TRAILERS_BATCH_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, TmdbBatchTrailerEntry>;
+    const now = Date.now();
+    const fresh: Record<string, TmdbBatchTrailerEntry> = {};
+    for (const [k, v] of Object.entries(parsed || {})) {
+      if (v && typeof v === 'object' && (!v.savedAt || now - v.savedAt < TRAILERS_BATCH_TTL_MS)) {
+        fresh[k] = v;
+      }
+    }
+    return fresh;
+  } catch {
+    return {};
+  }
+}
+
+function writeCachedTrailersMap(map: Record<string, TmdbBatchTrailerEntry>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(TRAILERS_BATCH_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export async function fetchTmdbTrailersBatch(
+  items: TmdbBatchTrailerItem[]
+): Promise<{ configured: boolean; map: Record<string, TmdbBatchTrailerEntry> }> {
+  const existing = readCachedTrailersMap();
+  const missing = items.filter((item) => !(item.key in existing));
+  if (missing.length === 0) {
+    return { configured: true, map: existing };
+  }
+
+  try {
+    const res = await fetch('/api/tmdb/videos/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: missing.slice(0, 36) }),
+    });
+    if (!res.ok) return { configured: true, map: existing };
+    const data = (await res.json()) as {
+      ok?: boolean;
+      configured?: boolean;
+      results?: Record<string, { tmdbId?: number; trailer: TmdbTrailerInfo | null; backdrops: string[] }>;
+    };
+    if (!data?.ok) return { configured: true, map: existing };
+    if (data.configured === false) return { configured: false, map: existing };
+
+    const now = Date.now();
+    const merged: Record<string, TmdbBatchTrailerEntry> = { ...existing };
+    for (const [k, val] of Object.entries(data.results || {})) {
+      merged[k] = {
+        tmdbId: val.tmdbId,
+        trailer: val.trailer || null,
+        backdrops: Array.isArray(val.backdrops) ? val.backdrops : [],
+        savedAt: now,
+      };
+    }
+    writeCachedTrailersMap(merged);
+    return { configured: true, map: merged };
+  } catch {
+    return { configured: true, map: existing };
+  }
+}
 

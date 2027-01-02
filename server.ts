@@ -1,4 +1,5 @@
 import express from 'express';
+import helmet from 'helmet';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -17,10 +18,26 @@ const SITE_SETTINGS_FILE_PATH = path.resolve(__dirname, 'src', 'data', 'savedSit
 const SITE_SETTINGS_BACKUP_PATH = path.resolve(__dirname, 'src', 'data', 'savedSiteSettings.backup.json');
 const ADMIN_WALLPAPER_ASSET_DIR = path.resolve(__dirname, 'src', 'data');
 const ADMIN_WALLPAPER_META_FILE = path.resolve(__dirname, 'src', 'data', 'adminWallpaperAsset.json');
+const ADMIN_AUTH_WALLPAPER_META_FILE = path.resolve(__dirname, 'src', 'data', 'adminAuthWallpaperAsset.json');
+const GLOBAL_WALLPAPERS_FILE_PATH = path.resolve(__dirname, 'src', 'data', 'savedGlobalWallpapers.json');
+const GLOBAL_WALLPAPERS_BACKUP_PATH = path.resolve(__dirname, 'src', 'data', 'savedGlobalWallpapers.backup.json');
+const GLOBAL_WALLPAPERS_ASSETS_META_FILE = path.resolve(__dirname, 'src', 'data', 'globalWallpaperAssets.json');
 const TMDB_MAPPINGS_PATH = path.resolve(__dirname, 'src', 'data', 'tmdbMappings.json');
 const TMDB_DISCOVER_CACHE_PATH = path.resolve(__dirname, 'src', 'data', 'tmdbDiscoverCache.json');
-const FIREBASE_PROJECT_ID = 'rock-science-qlvvl';
-const OWNER_ADMIN_EMAIL = 'rokyg095@gmail.com';
+const FIREBASE_PROJECT_ID = (process.env.FIREBASE_PROJECT_ID || 'rock-science-qlvvl').trim();
+const FIRESTORE_DATABASE_ID = (() => {
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { firestoreDatabaseId?: string };
+      if (cfg?.firestoreDatabaseId) return cfg.firestoreDatabaseId.trim();
+    }
+  } catch {
+    // ignore read error
+  }
+  return 'ai-studio-aniverse-f39e1c23-fa8c-471d-baa5-dc5fe5fe91ee';
+})();
+const OWNER_ADMIN_EMAIL = (process.env.OWNER_ADMIN_EMAIL || 'rokyg095@gmail.com').trim().toLowerCase();
 const DIST_DIR = path.resolve(__dirname, 'dist');
 const PORT = Number(process.env.PORT) || 3000;
 const TMDB_API_BASE = 'https://api.themoviedb.org/3';
@@ -596,6 +613,43 @@ function cleanTitleForTmdbSearch(raw: string): string {
     .trim();
 }
 
+const TMDB_MAX_CONCURRENT_REQUESTS = 8;
+let tmdbActiveRequests = 0;
+const tmdbRequestQueue: Array<() => void> = [];
+
+function acquireTmdbSlot(): Promise<void> {
+  if (tmdbActiveRequests < TMDB_MAX_CONCURRENT_REQUESTS) {
+    tmdbActiveRequests += 1;
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    tmdbRequestQueue.push(() => {
+      tmdbActiveRequests += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseTmdbSlot(): void {
+  tmdbActiveRequests = Math.max(0, tmdbActiveRequests - 1);
+  const next = tmdbRequestQueue.shift();
+  if (next) next();
+}
+
+function isTimeoutOrTransientFetchError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = String((err as { name?: string }).name || '');
+  const code = String((err as { code?: string; cause?: { code?: string } }).code || (err as { cause?: { code?: string } }).cause?.code || '');
+  return (
+    name === 'TimeoutError' ||
+    name === 'AbortError' ||
+    code === 'ETIMEDOUT' ||
+    code === 'ECONNRESET' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    code === 'UND_ERR_HEADERS_TIMEOUT'
+  );
+}
+
 async function fetchTmdbJson<T = Record<string, unknown>>(
   endpoint: string,
   params: Record<string, string | number | undefined> = {}
@@ -621,12 +675,35 @@ async function fetchTmdbJson<T = Record<string, unknown>>(
     headers.Authorization = `Bearer ${apiKey}`;
   }
 
-  const res = await fetch(url.toString(), {
-    headers,
-    signal: AbortSignal.timeout(8500),
-  });
-  if (!res.ok) return null;
-  return (await res.json()) as T;
+  const timeouts = [6500, 9000];
+  for (let attempt = 0; attempt < timeouts.length; attempt++) {
+    await acquireTmdbSlot();
+    try {
+      const res = await fetch(url.toString(), {
+        headers,
+        signal: AbortSignal.timeout(timeouts[attempt]),
+      });
+      if (!res.ok) {
+        if (res.status >= 500 || res.status === 429) {
+          if (attempt < timeouts.length - 1) {
+            await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+            continue;
+          }
+        }
+        return null;
+      }
+      return (await res.json()) as T;
+    } catch (err) {
+      if (attempt < timeouts.length - 1 && isTimeoutOrTransientFetchError(err)) {
+        await new Promise((r) => setTimeout(r, 200));
+        continue;
+      }
+      return null;
+    } finally {
+      releaseTmdbSlot();
+    }
+  }
+  return null;
 }
 
 function formatRuntimeDuration(minutes?: number | null): string {
@@ -913,6 +990,55 @@ function decodeBase64Url(input: string): Buffer {
   return Buffer.from(normalized + '='.repeat(padLen), 'base64');
 }
 
+const dynamicAdminVerifyCache = new Map<string, { isAdmin: boolean; expiresAt: number }>();
+
+async function verifyDynamicAdminViaFirestore(idToken: string, email: string): Promise<boolean> {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return false;
+  if (normalized === OWNER_ADMIN_EMAIL) return true;
+
+  const cached = dynamicAdminVerifyCache.get(normalized);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.isAdmin;
+  }
+
+  try {
+    const endpoint = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      FIREBASE_PROJECT_ID
+    )}/databases/${encodeURIComponent(FIRESTORE_DATABASE_ID)}/documents/config/admins`;
+    const resp = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!resp.ok) {
+      dynamicAdminVerifyCache.set(normalized, {
+        isAdmin: false,
+        expiresAt: Date.now() + 10_000,
+      });
+      return false;
+    }
+    const body = (await resp.json()) as {
+      fields?: {
+        emails?: { arrayValue?: { values?: Array<{ stringValue?: string }> } };
+      };
+    };
+    const vals = body?.fields?.emails?.arrayValue?.values || [];
+    const allowed = vals.some(
+      (v) => typeof v?.stringValue === 'string' && v.stringValue.trim().toLowerCase() === normalized
+    );
+    dynamicAdminVerifyCache.set(normalized, {
+      isAdmin: allowed,
+      expiresAt: Date.now() + (allowed ? 45_000 : 10_000),
+    });
+    return allowed;
+  } catch {
+    return false;
+  }
+}
+
 async function verifyFirebaseAdminBearerToken(
   req: express.Request
 ): Promise<{ uid: string; email: string } | null> {
@@ -957,7 +1083,14 @@ async function verifyFirebaseAdminBearerToken(
     if (typeof payload.iat === 'number' && payload.iat > nowSec + 300) return null;
 
     const email = String(payload.email || '').trim().toLowerCase();
-    if (payload.email_verified !== true || email !== OWNER_ADMIN_EMAIL) return null;
+    if (payload.email_verified !== true || !email) return null;
+
+    if (email === OWNER_ADMIN_EMAIL) {
+      return { uid: payload.sub, email };
+    }
+
+    const isDynamicAdmin = await verifyDynamicAdminViaFirestore(token, email);
+    if (!isDynamicAdmin) return null;
 
     return { uid: payload.sub, email };
   } catch {
@@ -965,9 +1098,219 @@ async function verifyFirebaseAdminBearerToken(
   }
 }
 
+function isSafeEpisodeSourceUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().slice(0, 1000);
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/')) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return trimmed;
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+function sanitizeServerEpisodeSource(raw: unknown): EpisodeSourceRecord | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const driveLink = isSafeEpisodeSourceUrl(obj.driveLink);
+  const videoUrl = isSafeEpisodeSourceUrl(obj.videoUrl) || driveLink;
+  const backupDriveLinks = Array.isArray(obj.backupDriveLinks)
+    ? obj.backupDriveLinks
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .slice(0, 10)
+        .map((item, idx) => ({
+          id: String(item.id || `bkp-${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || `bkp-${idx + 1}`,
+          url: isSafeEpisodeSourceUrl(item.url),
+          accountLabel: String(item.accountLabel || '').trim().slice(0, 120),
+        }))
+        .filter((item) => Boolean(item.url))
+    : [];
+  const subtitles = Array.isArray(obj.subtitles)
+    ? obj.subtitles
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .slice(0, 10)
+        .map((item, idx) => ({
+          id: String(item.id || `sub-${idx + 1}`).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || `sub-${idx + 1}`,
+          lang: String(item.lang || 'ar').trim().slice(0, 16),
+          label: String(item.label || '').trim().slice(0, 80),
+          src: isSafeEpisodeSourceUrl(item.src),
+          default: item.default === true,
+        }))
+        .filter((item) => Boolean(item.src))
+    : [];
+  const infoHashRaw = typeof obj.infoHash === 'string' ? obj.infoHash.trim().toLowerCase() : '';
+  const infoHash = /^[a-f0-9]{40}$/.test(infoHashRaw) ? infoHashRaw : '';
+  const fileIndexRaw = obj.fileIndex;
+  const fileIndex =
+    typeof fileIndexRaw === 'number' && Number.isInteger(fileIndexRaw) && fileIndexRaw >= 0 && fileIndexRaw <= 5000
+      ? fileIndexRaw
+      : null;
+
+  return {
+    driveLink,
+    videoUrl,
+    accountLabel: typeof obj.accountLabel === 'string' ? obj.accountLabel.trim().slice(0, 120) : '',
+    backupDriveLinks,
+    subtitles,
+    infoHash,
+    fileIndex,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function createRateLimiter(maxRequests: number, windowMs: number): express.RequestHandler {
+  const buckets = new Map<string, { count: number; resetAt: number }>();
+  return (req, res, next) => {
+    const key = String(req.ip || req.socket.remoteAddress || 'unknown');
+    const now = Date.now();
+    const existing = buckets.get(key);
+    if (!existing || existing.resetAt <= now) {
+      if (buckets.size > 2000) buckets.clear();
+      buckets.set(key, { count: 1, resetAt: now + windowMs });
+      next();
+      return;
+    }
+    if (existing.count >= maxRequests) {
+      res.status(429).json({ ok: false, error: 'Too many requests, please retry shortly.' });
+      return;
+    }
+    existing.count += 1;
+    next();
+  };
+}
+
+const ADMIN_ROUTE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function isPrivateOrMetadataHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower === '169.254.169.254' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const ipv4 = lower.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function startServer(): Promise<void> {
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
+
+  const enforceStrictXfo =
+    process.env.VERCEL === '1' || process.env.ENFORCE_X_FRAME_OPTIONS === 'true';
+
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        useDefaults: true,
+        directives: {
+          defaultSrc: ["'self'"],
+          baseUri: ["'self'"],
+          objectSrc: ["'none'"],
+          formAction: ["'self'"],
+          frameAncestors: enforceStrictXfo
+            ? ["'self'"]
+            : ["'self'", 'https://aistudio.google.com', 'https://*.google.com', 'https://*.googleusercontent.com'],
+          scriptSrc: [
+            "'self'",
+            "'unsafe-inline'",
+            "'unsafe-eval'",
+            'https://apis.google.com',
+            'https://www.gstatic.com',
+            'https://www.youtube.com',
+            'https://s.ytimg.com',
+          ],
+          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+          fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
+          imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+          mediaSrc: ["'self'", 'blob:', 'https:'],
+          connectSrc: [
+            "'self'",
+            'https://*.googleapis.com',
+            'https://*.firebaseio.com',
+            'https://*.firebaseapp.com',
+            'https://accounts.google.com',
+            'https://identitytoolkit.googleapis.com',
+            'https://securetoken.googleapis.com',
+            'https://firestore.googleapis.com',
+            'https://api.themoviedb.org',
+            'https://www.omdbapi.com',
+            'https://graphql.anilist.co',
+            'https://api.tvmaze.com',
+            'https://kitsu.io',
+            'https://api.mangadex.org',
+            'https://api.codespecters.com',
+          ],
+          frameSrc: [
+            "'self'",
+            'https://www.youtube.com',
+            'https://www.youtube-nocookie.com',
+            'https://drive.google.com',
+            'https://api.codespecters.com',
+            'https://*.firebaseapp.com',
+            'https://accounts.google.com',
+          ],
+        },
+      },
+      strictTransportSecurity: {
+        maxAge: 31536000,
+        includeSubDomains: true,
+        preload: true,
+      },
+      noSniff: true,
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+      xFrameOptions: enforceStrictXfo ? { action: 'sameorigin' } : false,
+      crossOriginEmbedderPolicy: false,
+      crossOriginOpenerPolicy: { policy: 'same-origin-allow-popups' },
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+    })
+  );
+
+  app.use((_req, res, next) => {
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=(), payment=(), usb=()'
+    );
+    next();
+  });
+
   app.use(express.json({ limit: '16mb' }));
+
+  const adminMutationLimiter = createRateLimiter(60, 60 * 1000);
+  const authCheckLimiter = createRateLimiter(40, 60 * 1000);
+
+  // Server-side admin verification endpoint (supports owner + dynamic config/admins emails)
+  app.get('/api/auth/admin-status', authCheckLimiter, async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const admin = await verifyFirebaseAdminBearerToken(req);
+    if (!admin) {
+      res.status(200).json({ ok: true, isAdmin: false });
+      return;
+    }
+    res.status(200).json({
+      ok: true,
+      isAdmin: true,
+      uid: admin.uid,
+      email: admin.email,
+      isPrimaryOwner: admin.email === OWNER_ADMIN_EMAIL,
+    });
+  });
 
   // Get all saved episode sources
   app.get('/api/episode-sources', (_req, res) => {
@@ -1024,6 +1367,13 @@ async function startServer(): Promise<void> {
     wallpaperUrl: string;
     wallpaperClarityBoost: boolean;
     updatedAt: string | null;
+    authWallpaperMode: 'preset' | 'url' | 'upload';
+    authWallpaperPresetId: 'obsidian' | 'graphite-mist' | 'cinema-charcoal' | 'anime-sky' | 'deep-midnight';
+    authWallpaperUrl: string;
+    authWallpaperClarityBoost: boolean;
+    splashBgType: 'image' | 'video' | 'poster-wall';
+    splashVideoUrl: string;
+    authWallpaperUpdatedAt: string | null;
   }
 
   interface ServerWallpaperAssetMeta {
@@ -1032,6 +1382,31 @@ async function startServer(): Promise<void> {
     sizeBytes: number;
     updatedAt: string;
   }
+
+  const AUTH_PRESET_IDS = new Set([
+    'obsidian',
+    'graphite-mist',
+    'cinema-charcoal',
+    'anime-sky',
+    'deep-midnight',
+  ]);
+
+  const sanitizeServerAuthPresetId = (val: unknown): ServerSiteSettings['authWallpaperPresetId'] => {
+    if (typeof val === 'string' && AUTH_PRESET_IDS.has(val)) {
+      return val as ServerSiteSettings['authWallpaperPresetId'];
+    }
+    return 'obsidian';
+  };
+
+  const sanitizeServerAuthMode = (val: unknown): ServerSiteSettings['authWallpaperMode'] => {
+    if (val === 'url' || val === 'upload' || val === 'preset') return val;
+    return 'preset';
+  };
+
+  const sanitizeServerSplashBgType = (val: unknown): ServerSiteSettings['splashBgType'] => {
+    if (val === 'video' || val === 'poster-wall') return val;
+    return 'image';
+  };
 
   const clampServerBrightness = (val: unknown): number => {
     const n = Number(val);
@@ -1044,6 +1419,7 @@ async function startServer(): Promise<void> {
     const trimmed = val.trim();
     if (!trimmed || trimmed.length > 4096) return '';
     if (trimmed.startsWith('/api/site-settings/wallpaper-asset')) return trimmed;
+    if (trimmed.startsWith('/api/site-settings/auth-wallpaper-asset')) return trimmed;
     if (trimmed.startsWith('/')) return trimmed;
     try {
       const parsed = new URL(trimmed);
@@ -1054,47 +1430,58 @@ async function startServer(): Promise<void> {
     return '';
   };
 
+  const DEFAULT_SERVER_SITE_SETTINGS: ServerSiteSettings = {
+    wallpaperBrightness: 100,
+    wallpaperUrl: '',
+    wallpaperClarityBoost: false,
+    updatedAt: null,
+    authWallpaperMode: 'preset',
+    authWallpaperPresetId: 'obsidian',
+    authWallpaperUrl: '',
+    authWallpaperClarityBoost: false,
+    splashBgType: 'image',
+    splashVideoUrl: '',
+    authWallpaperUpdatedAt: null,
+  };
+
   const readSiteSettingsFromDisk = (): ServerSiteSettings => {
     const parseFile = (filePath: string): ServerSiteSettings | null => {
       if (!fs.existsSync(filePath)) return null;
       const raw = fs.readFileSync(filePath, 'utf8').trim();
       if (!raw) return null;
-      const parsed = JSON.parse(raw) as {
-        wallpaperBrightness?: unknown;
-        wallpaperUrl?: unknown;
-        wallpaperClarityBoost?: unknown;
-        updatedAt?: unknown;
-      };
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
       if (typeof parsed?.wallpaperBrightness !== 'number') return null;
+      const authUrl = sanitizeServerWallpaperUrl(parsed.authWallpaperUrl).slice(0, 1000);
+      const rawAuthMode = sanitizeServerAuthMode(parsed.authWallpaperMode);
+      const authMode: ServerSiteSettings['authWallpaperMode'] =
+        (rawAuthMode === 'url' || rawAuthMode === 'upload') && authUrl ? rawAuthMode : 'preset';
+      const splashVideoUrl = sanitizeServerWallpaperUrl(parsed.splashVideoUrl).slice(0, 1000);
       return {
         wallpaperBrightness: clampServerBrightness(parsed.wallpaperBrightness),
         wallpaperUrl: sanitizeServerWallpaperUrl(parsed.wallpaperUrl),
         wallpaperClarityBoost: parsed.wallpaperClarityBoost === true,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+        authWallpaperMode: authMode,
+        authWallpaperPresetId: sanitizeServerAuthPresetId(parsed.authWallpaperPresetId),
+        authWallpaperUrl: authMode === 'preset' ? '' : authUrl,
+        authWallpaperClarityBoost: parsed.authWallpaperClarityBoost === true,
+        splashBgType: sanitizeServerSplashBgType(parsed.splashBgType),
+        splashVideoUrl,
+        authWallpaperUpdatedAt:
+          typeof parsed.authWallpaperUpdatedAt === 'string' ? parsed.authWallpaperUpdatedAt : null,
       };
     };
     try {
-      return parseFile(SITE_SETTINGS_FILE_PATH) || parseFile(SITE_SETTINGS_BACKUP_PATH) || {
-        wallpaperBrightness: 100,
-        wallpaperUrl: '',
-        wallpaperClarityBoost: false,
-        updatedAt: null,
-      };
+      return (
+        parseFile(SITE_SETTINGS_FILE_PATH) ||
+        parseFile(SITE_SETTINGS_BACKUP_PATH) ||
+        { ...DEFAULT_SERVER_SITE_SETTINGS }
+      );
     } catch {
       try {
-        return parseFile(SITE_SETTINGS_BACKUP_PATH) || {
-          wallpaperBrightness: 100,
-          wallpaperUrl: '',
-          wallpaperClarityBoost: false,
-          updatedAt: null,
-        };
+        return parseFile(SITE_SETTINGS_BACKUP_PATH) || { ...DEFAULT_SERVER_SITE_SETTINGS };
       } catch {
-        return {
-          wallpaperBrightness: 100,
-          wallpaperUrl: '',
-          wallpaperClarityBoost: false,
-          updatedAt: null,
-        };
+        return { ...DEFAULT_SERVER_SITE_SETTINGS };
       }
     }
   };
@@ -1126,7 +1513,12 @@ async function startServer(): Promise<void> {
         const meta = JSON.parse(fs.readFileSync(ADMIN_WALLPAPER_META_FILE, 'utf8')) as Partial<ServerWallpaperAssetMeta>;
         if (meta?.fileName && !meta.fileName.includes('/') && !meta.fileName.includes('\\')) {
           const oldPath = path.resolve(ADMIN_WALLPAPER_ASSET_DIR, meta.fileName);
-          if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+          if (
+            oldPath.startsWith(ADMIN_WALLPAPER_ASSET_DIR + path.sep) &&
+            fs.existsSync(oldPath)
+          ) {
+            fs.unlinkSync(oldPath);
+          }
         }
         fs.unlinkSync(ADMIN_WALLPAPER_META_FILE);
       }
@@ -1148,7 +1540,10 @@ async function startServer(): Promise<void> {
         return;
       }
       const filePath = path.resolve(ADMIN_WALLPAPER_ASSET_DIR, meta.fileName);
-      if (!fs.existsSync(filePath)) {
+      if (
+        !filePath.startsWith(ADMIN_WALLPAPER_ASSET_DIR + path.sep) ||
+        !fs.existsSync(filePath)
+      ) {
         res.status(404).end();
         return;
       }
@@ -1259,6 +1654,7 @@ async function startServer(): Promise<void> {
       }
 
       const nextSettings: ServerSiteSettings = {
+        ...existing,
         wallpaperBrightness: existing.wallpaperBrightness,
         wallpaperUrl: nextWallpaperUrl,
         wallpaperClarityBoost: clarityBoost,
@@ -1269,6 +1665,679 @@ async function startServer(): Promise<void> {
     } catch (err) {
       console.error('Failed to persist global wallpaper:', err);
       res.status(500).json({ ok: false, error: 'Failed to persist global wallpaper' });
+    }
+  });
+
+  const removeStoredAuthWallpaperAsset = (): void => {
+    try {
+      if (fs.existsSync(ADMIN_AUTH_WALLPAPER_META_FILE)) {
+        const meta = JSON.parse(fs.readFileSync(ADMIN_AUTH_WALLPAPER_META_FILE, 'utf8')) as Partial<ServerWallpaperAssetMeta>;
+        if (meta?.fileName && !meta.fileName.includes('/') && !meta.fileName.includes('\\')) {
+          const oldPath = path.resolve(ADMIN_WALLPAPER_ASSET_DIR, meta.fileName);
+          if (
+            oldPath.startsWith(ADMIN_WALLPAPER_ASSET_DIR + path.sep) &&
+            fs.existsSync(oldPath)
+          ) {
+            fs.unlinkSync(oldPath);
+          }
+        }
+        fs.unlinkSync(ADMIN_AUTH_WALLPAPER_META_FILE);
+      }
+    } catch {
+      // Ignore asset cleanup errors
+    }
+  };
+
+  // Serve Admin uploaded Auth/Login wallpaper asset verbatim
+  app.get('/api/site-settings/auth-wallpaper-asset', (_req, res) => {
+    try {
+      if (!fs.existsSync(ADMIN_AUTH_WALLPAPER_META_FILE)) {
+        res.status(404).end();
+        return;
+      }
+      const meta = JSON.parse(fs.readFileSync(ADMIN_AUTH_WALLPAPER_META_FILE, 'utf8')) as ServerWallpaperAssetMeta;
+      if (!meta?.fileName || meta.fileName.includes('/') || meta.fileName.includes('\\')) {
+        res.status(404).end();
+        return;
+      }
+      const filePath = path.resolve(ADMIN_WALLPAPER_ASSET_DIR, meta.fileName);
+      if (
+        !filePath.startsWith(ADMIN_WALLPAPER_ASSET_DIR + path.sep) ||
+        !fs.existsSync(filePath)
+      ) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', meta.mimeType || 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.sendFile(filePath);
+    } catch {
+      res.status(404).end();
+    }
+  });
+
+  // Public read endpoint for Auth/Login screen wallpaper (completely separate from inside App Wallpaper)
+  app.get('/api/site-settings/auth-wallpaper', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const settings = readSiteSettingsFromDisk();
+    res.json({
+      ok: true,
+      mode: settings.authWallpaperMode,
+      presetId: settings.authWallpaperPresetId,
+      wallpaperUrl: settings.authWallpaperUrl,
+      clarityBoost: settings.authWallpaperClarityBoost,
+      splashBgType: settings.splashBgType,
+      splashVideoUrl: settings.splashVideoUrl,
+      updatedAt: settings.authWallpaperUpdatedAt,
+    });
+  });
+
+  // Admin-only endpoint to persist Auth/Login screen wallpaper independently
+  app.post('/api/site-settings/auth-wallpaper', async (req, res) => {
+    try {
+      const admin = await verifyFirebaseAdminBearerToken(req);
+      if (!admin) {
+        res.status(403).json({ ok: false, error: 'Admin verification required' });
+        return;
+      }
+      const existing = readSiteSettingsFromDisk();
+      const mode = String(req.body?.mode || '').trim();
+      const clarityBoost =
+        typeof req.body?.clarityBoost === 'boolean'
+          ? req.body.clarityBoost
+          : existing.authWallpaperClarityBoost;
+      const presetId = sanitizeServerAuthPresetId(req.body?.presetId ?? existing.authWallpaperPresetId);
+      const nowIso = new Date().toISOString();
+
+      let nextAuthMode: ServerSiteSettings['authWallpaperMode'] = existing.authWallpaperMode;
+      let nextAuthPresetId: ServerSiteSettings['authWallpaperPresetId'] = presetId;
+      let nextAuthUrl = existing.authWallpaperUrl;
+      let nextSplashBgType: ServerSiteSettings['splashBgType'] =
+        req.body?.splashBgType !== undefined
+          ? sanitizeServerSplashBgType(req.body.splashBgType)
+          : existing.splashBgType;
+      let nextSplashVideoUrl: string = existing.splashVideoUrl;
+
+      if (typeof req.body?.splashVideoUrl === 'string') {
+        const rawVideoUrl = req.body.splashVideoUrl.trim();
+        if (!rawVideoUrl) {
+          nextSplashVideoUrl = '';
+        } else {
+          const cleanVideoUrl = sanitizeServerWallpaperUrl(rawVideoUrl).slice(0, 1000);
+          if (!cleanVideoUrl) {
+            res.status(400).json({ ok: false, error: 'Invalid splash video URL' });
+            return;
+          }
+          nextSplashVideoUrl = cleanVideoUrl;
+        }
+      }
+
+      if (mode === 'reset') {
+        removeStoredAuthWallpaperAsset();
+        nextAuthMode = 'preset';
+        nextAuthPresetId = 'obsidian';
+        nextAuthUrl = '';
+        nextSplashBgType = 'image';
+        nextSplashVideoUrl = '';
+      } else if (mode === 'preset') {
+        removeStoredAuthWallpaperAsset();
+        nextAuthMode = 'preset';
+        nextAuthUrl = '';
+      } else if (mode === 'url') {
+        const cleanUrl = sanitizeServerWallpaperUrl(req.body?.wallpaperUrl).slice(0, 1000);
+        if (!cleanUrl) {
+          res.status(400).json({ ok: false, error: 'Invalid auth wallpaper image URL' });
+          return;
+        }
+        if (!cleanUrl.startsWith('/api/site-settings/auth-wallpaper-asset')) {
+          removeStoredAuthWallpaperAsset();
+        }
+        nextAuthMode = 'url';
+        nextAuthUrl = cleanUrl;
+      } else if (mode === 'upload') {
+        const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+        const match = dataUrl.match(/^data:(image\/(?:png|jpeg|jpg|webp|avif|gif));base64,([A-Za-z0-9+/=]+)$/i);
+        if (!match) {
+          res.status(400).json({ ok: false, error: 'Invalid image data payload' });
+          return;
+        }
+        const mimeType = match[1].toLowerCase();
+        const ext = MIME_TO_EXT[mimeType] || 'png';
+        const buffer = Buffer.from(match[2], 'base64');
+        if (buffer.length === 0 || buffer.length > 12 * 1024 * 1024) {
+          res.status(400).json({ ok: false, error: 'Auth wallpaper exceeds 12MB server limit' });
+          return;
+        }
+        removeStoredAuthWallpaperAsset();
+        const fileName = `admin-auth-wallpaper.${ext}`;
+        const assetPath = path.resolve(ADMIN_WALLPAPER_ASSET_DIR, fileName);
+        const tmpAsset = `${assetPath}.tmp`;
+        fs.writeFileSync(tmpAsset, buffer);
+        fs.renameSync(tmpAsset, assetPath);
+
+        const meta: ServerWallpaperAssetMeta = {
+          fileName,
+          mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+          sizeBytes: buffer.length,
+          updatedAt: nowIso,
+        };
+        const tmpMeta = `${ADMIN_AUTH_WALLPAPER_META_FILE}.tmp`;
+        fs.writeFileSync(tmpMeta, `${JSON.stringify(meta, null, 2)}\n`, 'utf8');
+        fs.renameSync(tmpMeta, ADMIN_AUTH_WALLPAPER_META_FILE);
+
+        nextAuthMode = 'upload';
+        nextAuthUrl = `/api/site-settings/auth-wallpaper-asset?v=${Date.now()}`;
+      } else if (mode === 'splash-media') {
+        if (typeof req.body?.wallpaperUrl === 'string') {
+          const rawImageUrl = req.body.wallpaperUrl.trim();
+          if (!rawImageUrl) {
+            if (existing.authWallpaperMode === 'url') {
+              nextAuthMode = 'preset';
+              nextAuthUrl = '';
+            }
+          } else {
+            const cleanImgUrl = sanitizeServerWallpaperUrl(rawImageUrl).slice(0, 1000);
+            if (!cleanImgUrl) {
+              res.status(400).json({ ok: false, error: 'Invalid auth wallpaper image URL' });
+              return;
+            }
+            if (!cleanImgUrl.startsWith('/api/site-settings/auth-wallpaper-asset')) {
+              removeStoredAuthWallpaperAsset();
+            }
+            nextAuthMode = 'url';
+            nextAuthUrl = cleanImgUrl;
+          }
+        }
+      } else {
+        res.status(400).json({ ok: false, error: 'Unsupported auth wallpaper update mode' });
+        return;
+      }
+
+      const nextSettings: ServerSiteSettings = {
+        ...existing,
+        authWallpaperMode: nextAuthMode,
+        authWallpaperPresetId: nextAuthPresetId,
+        authWallpaperUrl: nextAuthUrl,
+        authWallpaperClarityBoost: clarityBoost,
+        splashBgType: nextSplashBgType,
+        splashVideoUrl: nextSplashVideoUrl,
+        authWallpaperUpdatedAt: nowIso,
+      };
+      writeSiteSettingsToDisk(nextSettings);
+      res.json({
+        ok: true,
+        mode: nextAuthMode,
+        presetId: nextAuthPresetId,
+        wallpaperUrl: nextAuthUrl,
+        clarityBoost,
+        splashBgType: nextSplashBgType,
+        splashVideoUrl: nextSplashVideoUrl,
+        updatedAt: nowIso,
+      });
+    } catch (err) {
+      console.error('Failed to persist auth wallpaper:', err);
+      res.status(500).json({ ok: false, error: 'Failed to persist auth wallpaper' });
+    }
+  });
+
+  // Shared Global Wallpapers state (unified main site, per-provider slots, watch default & per-work watch wallpapers)
+  interface ServerGlobalWallpapersState {
+    unifiedMode: 'preset' | 'url' | 'upload';
+    unifiedPresetId: 'default' | 'anime-sky' | 'deep-navy' | 'aurora-azure' | 'twilight-blue';
+    unifiedUrl: string;
+    unifiedClarityBoost: boolean;
+    providerWallpapers: Record<string, string>;
+    watchDefaultMode: 'default' | 'preset' | 'url' | 'upload';
+    watchDefaultPresetId: 'apple-glass-default' | 'obsidian-cinema' | 'charcoal-velvet' | 'anime-sky';
+    watchDefaultUrl: string;
+    watchDefaultDimLevel: number;
+    watchWorkWallpapers: Record<string, string>;
+    updatedAt: string | null;
+  }
+
+  const UNIFIED_PRESET_IDS = new Set([
+    'default',
+    'anime-sky',
+    'deep-navy',
+    'aurora-azure',
+    'twilight-blue',
+  ]);
+  const WATCH_PRESET_IDS = new Set([
+    'apple-glass-default',
+    'obsidian-cinema',
+    'charcoal-velvet',
+    'anime-sky',
+  ]);
+
+  const DEFAULT_GLOBAL_WALLPAPERS: ServerGlobalWallpapersState = {
+    unifiedMode: 'preset',
+    unifiedPresetId: 'default',
+    unifiedUrl: '',
+    unifiedClarityBoost: false,
+    providerWallpapers: {},
+    watchDefaultMode: 'default',
+    watchDefaultPresetId: 'apple-glass-default',
+    watchDefaultUrl: '',
+    watchDefaultDimLevel: 40,
+    watchWorkWallpapers: {},
+    updatedAt: null,
+  };
+
+  const sanitizeGlobalUrlMap = (raw: unknown, maxEntries: number): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+      const cleanKey = key.trim();
+      if (!ADMIN_ROUTE_ID_REGEX.test(cleanKey)) continue;
+      const cleanUrl = sanitizeServerWallpaperUrl(val).slice(0, 1000);
+      if (!cleanUrl) continue;
+      out[cleanKey] = cleanUrl;
+      if (Object.keys(out).length >= maxEntries) break;
+    }
+    return out;
+  };
+
+  const sanitizeGlobalWallpapersState = (raw: unknown): ServerGlobalWallpapersState => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { ...DEFAULT_GLOBAL_WALLPAPERS };
+    }
+    const obj = raw as Record<string, unknown>;
+    const unifiedUrl = sanitizeServerWallpaperUrl(obj.unifiedUrl).slice(0, 1000);
+    const rawUnifiedMode =
+      obj.unifiedMode === 'url' || obj.unifiedMode === 'upload' || obj.unifiedMode === 'preset'
+        ? obj.unifiedMode
+        : 'preset';
+    const unifiedMode: ServerGlobalWallpapersState['unifiedMode'] =
+      (rawUnifiedMode === 'url' || rawUnifiedMode === 'upload') && unifiedUrl
+        ? rawUnifiedMode
+        : 'preset';
+    const unifiedPresetId = (
+      typeof obj.unifiedPresetId === 'string' && UNIFIED_PRESET_IDS.has(obj.unifiedPresetId)
+        ? obj.unifiedPresetId
+        : 'default'
+    ) as ServerGlobalWallpapersState['unifiedPresetId'];
+
+    const watchDefaultUrl = sanitizeServerWallpaperUrl(obj.watchDefaultUrl).slice(0, 1000);
+    const rawWatchMode =
+      obj.watchDefaultMode === 'preset' ||
+      obj.watchDefaultMode === 'url' ||
+      obj.watchDefaultMode === 'upload' ||
+      obj.watchDefaultMode === 'default'
+        ? obj.watchDefaultMode
+        : 'default';
+    const watchDefaultMode: ServerGlobalWallpapersState['watchDefaultMode'] =
+      (rawWatchMode === 'url' || rawWatchMode === 'upload') && !watchDefaultUrl
+        ? 'default'
+        : rawWatchMode;
+    const watchDefaultPresetId = (
+      typeof obj.watchDefaultPresetId === 'string' && WATCH_PRESET_IDS.has(obj.watchDefaultPresetId)
+        ? obj.watchDefaultPresetId
+        : 'apple-glass-default'
+    ) as ServerGlobalWallpapersState['watchDefaultPresetId'];
+    const dimNum = Number(obj.watchDefaultDimLevel);
+    const watchDefaultDimLevel = Number.isFinite(dimNum)
+      ? Math.min(85, Math.max(0, Math.round(dimNum)))
+      : 40;
+
+    return {
+      unifiedMode,
+      unifiedPresetId,
+      unifiedUrl: unifiedMode === 'preset' ? '' : unifiedUrl,
+      unifiedClarityBoost: obj.unifiedClarityBoost === true,
+      providerWallpapers: sanitizeGlobalUrlMap(obj.providerWallpapers, 30),
+      watchDefaultMode,
+      watchDefaultPresetId,
+      watchDefaultUrl:
+        watchDefaultMode === 'url' || watchDefaultMode === 'upload' ? watchDefaultUrl : '',
+      watchDefaultDimLevel,
+      watchWorkWallpapers: sanitizeGlobalUrlMap(obj.watchWorkWallpapers, 150),
+      updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : null,
+    };
+  };
+
+  const readGlobalWallpapersFromDisk = (): ServerGlobalWallpapersState => {
+    const readFile = (p: string): ServerGlobalWallpapersState | null => {
+      if (!fs.existsSync(p)) return null;
+      const raw = fs.readFileSync(p, 'utf8').trim();
+      if (!raw) return null;
+      return sanitizeGlobalWallpapersState(JSON.parse(raw));
+    };
+    try {
+      return (
+        readFile(GLOBAL_WALLPAPERS_FILE_PATH) ||
+        readFile(GLOBAL_WALLPAPERS_BACKUP_PATH) ||
+        { ...DEFAULT_GLOBAL_WALLPAPERS }
+      );
+    } catch {
+      try {
+        return readFile(GLOBAL_WALLPAPERS_BACKUP_PATH) || { ...DEFAULT_GLOBAL_WALLPAPERS };
+      } catch {
+        return { ...DEFAULT_GLOBAL_WALLPAPERS };
+      }
+    }
+  };
+
+  const writeGlobalWallpapersToDisk = (state: ServerGlobalWallpapersState): void => {
+    const dir = path.dirname(GLOBAL_WALLPAPERS_FILE_PATH);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const formatted = `${JSON.stringify(state, null, 2)}\n`;
+    const tmpMain = `${GLOBAL_WALLPAPERS_FILE_PATH}.tmp`;
+    fs.writeFileSync(tmpMain, formatted, 'utf8');
+    fs.renameSync(tmpMain, GLOBAL_WALLPAPERS_FILE_PATH);
+    const tmpBak = `${GLOBAL_WALLPAPERS_BACKUP_PATH}.tmp`;
+    fs.writeFileSync(tmpBak, formatted, 'utf8');
+    fs.renameSync(tmpBak, GLOBAL_WALLPAPERS_BACKUP_PATH);
+  };
+
+  const CUSTOM_SLOT_KEY_REGEX = /^[a-zA-Z0-9_-]{1,80}$/;
+
+  const readCustomAssetIndex = (): Record<string, ServerWallpaperAssetMeta> => {
+    try {
+      if (!fs.existsSync(GLOBAL_WALLPAPERS_ASSETS_META_FILE)) return {};
+      const parsed = JSON.parse(fs.readFileSync(GLOBAL_WALLPAPERS_ASSETS_META_FILE, 'utf8'));
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, ServerWallpaperAssetMeta>)
+        : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const writeCustomAssetIndex = (index: Record<string, ServerWallpaperAssetMeta>): void => {
+    const dir = path.dirname(GLOBAL_WALLPAPERS_ASSETS_META_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const tmp = `${GLOBAL_WALLPAPERS_ASSETS_META_FILE}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify(index, null, 2)}\n`, 'utf8');
+    fs.renameSync(tmp, GLOBAL_WALLPAPERS_ASSETS_META_FILE);
+  };
+
+  const saveCustomSlotImageAsset = (slotKey: string, dataUrl: string): string => {
+    if (!CUSTOM_SLOT_KEY_REGEX.test(slotKey)) {
+      throw new Error('Invalid slot key');
+    }
+    const match = dataUrl.trim().match(/^data:(image\/(?:png|jpeg|jpg|webp|avif|gif));base64,([A-Za-z0-9+/=]+)$/i);
+    if (!match) {
+      throw new Error('Invalid lossless image data payload');
+    }
+    const mimeType = match[1].toLowerCase();
+    const ext = MIME_TO_EXT[mimeType] || 'png';
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length === 0 || buffer.length > 12 * 1024 * 1024) {
+      throw new Error('Image exceeds 12MB server limit');
+    }
+
+    const index = readCustomAssetIndex();
+    const prev = index[slotKey];
+    if (prev?.fileName && !prev.fileName.includes('/') && !prev.fileName.includes('\\')) {
+      const oldPath = path.resolve(ADMIN_WALLPAPER_ASSET_DIR, prev.fileName);
+      if (oldPath.startsWith(ADMIN_WALLPAPER_ASSET_DIR + path.sep) && fs.existsSync(oldPath)) {
+        try {
+          fs.unlinkSync(oldPath);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+
+    const fileName = `gw-${slotKey}.${ext}`;
+    const assetPath = path.resolve(ADMIN_WALLPAPER_ASSET_DIR, fileName);
+    if (!assetPath.startsWith(ADMIN_WALLPAPER_ASSET_DIR + path.sep)) {
+      throw new Error('Unsafe asset path');
+    }
+    const tmpAsset = `${assetPath}.tmp`;
+    fs.writeFileSync(tmpAsset, buffer);
+    fs.renameSync(tmpAsset, assetPath);
+
+    index[slotKey] = {
+      fileName,
+      mimeType: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+      sizeBytes: buffer.length,
+      updatedAt: new Date().toISOString(),
+    };
+    writeCustomAssetIndex(index);
+    return `/api/site-settings/custom-asset/${slotKey}?v=${Date.now()}`;
+  };
+
+  app.get('/api/site-settings/custom-asset/:slotKey', (req, res) => {
+    try {
+      const slotKey = String(req.params.slotKey || '').trim();
+      if (!CUSTOM_SLOT_KEY_REGEX.test(slotKey)) {
+        res.status(404).end();
+        return;
+      }
+      const index = readCustomAssetIndex();
+      const meta = index[slotKey];
+      if (!meta?.fileName || meta.fileName.includes('/') || meta.fileName.includes('\\')) {
+        res.status(404).end();
+        return;
+      }
+      const filePath = path.resolve(ADMIN_WALLPAPER_ASSET_DIR, meta.fileName);
+      if (
+        !filePath.startsWith(ADMIN_WALLPAPER_ASSET_DIR + path.sep) ||
+        !fs.existsSync(filePath)
+      ) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', meta.mimeType || 'image/png');
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.sendFile(filePath);
+    } catch {
+      res.status(404).end();
+    }
+  });
+
+  app.get('/api/site-settings/global-wallpapers', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const state = readGlobalWallpapersFromDisk();
+    res.json({ ok: true, ...state });
+  });
+
+  app.post('/api/site-settings/global-wallpapers', adminMutationLimiter, async (req, res) => {
+    try {
+      const admin = await verifyFirebaseAdminBearerToken(req);
+      if (!admin) {
+        res.status(403).json({ ok: false, error: 'Admin verification required' });
+        return;
+      }
+
+      const existing = readGlobalWallpapersFromDisk();
+      const action = String(req.body?.action || '').trim();
+      const nowIso = new Date().toISOString();
+      let nextState: ServerGlobalWallpapersState = { ...existing, updatedAt: nowIso };
+
+      if (action === 'set-unified') {
+        const mode = String(req.body?.mode || '').trim();
+        const clarityBoost =
+          typeof req.body?.clarityBoost === 'boolean'
+            ? req.body.clarityBoost
+            : existing.unifiedClarityBoost;
+        const presetId = (
+          typeof req.body?.presetId === 'string' && UNIFIED_PRESET_IDS.has(req.body.presetId)
+            ? req.body.presetId
+            : existing.unifiedPresetId
+        ) as ServerGlobalWallpapersState['unifiedPresetId'];
+
+        if (mode === 'reset') {
+          nextState = {
+            ...nextState,
+            unifiedMode: 'preset',
+            unifiedPresetId: 'default',
+            unifiedUrl: '',
+            unifiedClarityBoost: false,
+          };
+        } else if (mode === 'preset') {
+          nextState = {
+            ...nextState,
+            unifiedMode: 'preset',
+            unifiedPresetId: presetId,
+            unifiedUrl: '',
+            unifiedClarityBoost: clarityBoost,
+          };
+        } else if (mode === 'url') {
+          const cleanUrl = sanitizeServerWallpaperUrl(req.body?.url).slice(0, 1000);
+          if (!cleanUrl) {
+            res.status(400).json({ ok: false, error: 'Invalid unified wallpaper URL' });
+            return;
+          }
+          nextState = {
+            ...nextState,
+            unifiedMode: 'url',
+            unifiedPresetId: presetId,
+            unifiedUrl: cleanUrl,
+            unifiedClarityBoost: clarityBoost,
+          };
+        } else if (mode === 'upload') {
+          const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+          const uploadedUrl = saveCustomSlotImageAsset('unified-site', dataUrl);
+          nextState = {
+            ...nextState,
+            unifiedMode: 'upload',
+            unifiedPresetId: presetId,
+            unifiedUrl: uploadedUrl,
+            unifiedClarityBoost: clarityBoost,
+          };
+        } else if (mode === 'clarity-only') {
+          nextState = {
+            ...nextState,
+            unifiedClarityBoost: clarityBoost,
+          };
+        } else {
+          res.status(400).json({ ok: false, error: 'Unsupported unified wallpaper mode' });
+          return;
+        }
+      } else if (action === 'set-provider') {
+        const providerId = String(req.body?.providerId || '').trim().toLowerCase();
+        if (!ADMIN_ROUTE_ID_REGEX.test(providerId)) {
+          res.status(400).json({ ok: false, error: 'Invalid provider ID' });
+          return;
+        }
+        const mode = String(req.body?.mode || '').trim();
+        const nextProviders = { ...existing.providerWallpapers };
+        if (mode === 'clear') {
+          delete nextProviders[providerId];
+        } else if (mode === 'url') {
+          const cleanUrl = sanitizeServerWallpaperUrl(req.body?.url).slice(0, 1000);
+          if (!cleanUrl) {
+            res.status(400).json({ ok: false, error: 'Invalid provider wallpaper URL' });
+            return;
+          }
+          nextProviders[providerId] = cleanUrl;
+        } else if (mode === 'upload') {
+          const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+          nextProviders[providerId] = saveCustomSlotImageAsset(`provider-${providerId}`, dataUrl);
+        } else {
+          res.status(400).json({ ok: false, error: 'Unsupported provider wallpaper mode' });
+          return;
+        }
+        nextState = {
+          ...nextState,
+          providerWallpapers: sanitizeGlobalUrlMap(nextProviders, 30),
+        };
+      } else if (action === 'set-watch-default') {
+        const mode = String(req.body?.mode || existing.watchDefaultMode).trim();
+        const presetId = (
+          typeof req.body?.presetId === 'string' && WATCH_PRESET_IDS.has(req.body.presetId)
+            ? req.body.presetId
+            : existing.watchDefaultPresetId
+        ) as ServerGlobalWallpapersState['watchDefaultPresetId'];
+        const dimNum = Number(req.body?.dimLevel);
+        const dimLevel = Number.isFinite(dimNum)
+          ? Math.min(85, Math.max(0, Math.round(dimNum)))
+          : existing.watchDefaultDimLevel;
+
+        if (mode === 'reset' || mode === 'default') {
+          nextState = {
+            ...nextState,
+            watchDefaultMode: 'default',
+            watchDefaultPresetId: 'apple-glass-default',
+            watchDefaultUrl: '',
+            watchDefaultDimLevel: mode === 'reset' ? 40 : dimLevel,
+          };
+        } else if (mode === 'preset') {
+          nextState = {
+            ...nextState,
+            watchDefaultMode: 'preset',
+            watchDefaultPresetId: presetId,
+            watchDefaultUrl: '',
+            watchDefaultDimLevel: dimLevel,
+          };
+        } else if (mode === 'url') {
+          const cleanUrl = sanitizeServerWallpaperUrl(req.body?.url).slice(0, 1000);
+          if (!cleanUrl) {
+            res.status(400).json({ ok: false, error: 'Invalid watch wallpaper URL' });
+            return;
+          }
+          nextState = {
+            ...nextState,
+            watchDefaultMode: 'url',
+            watchDefaultPresetId: presetId,
+            watchDefaultUrl: cleanUrl,
+            watchDefaultDimLevel: dimLevel,
+          };
+        } else if (mode === 'upload') {
+          const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+          const uploadedUrl = saveCustomSlotImageAsset('watch-default', dataUrl);
+          nextState = {
+            ...nextState,
+            watchDefaultMode: 'upload',
+            watchDefaultPresetId: presetId,
+            watchDefaultUrl: uploadedUrl,
+            watchDefaultDimLevel: dimLevel,
+          };
+        } else if (mode === 'dim-only') {
+          nextState = {
+            ...nextState,
+            watchDefaultDimLevel: dimLevel,
+          };
+        } else {
+          res.status(400).json({ ok: false, error: 'Unsupported watch default mode' });
+          return;
+        }
+      } else if (action === 'set-watch-work') {
+        const seriesId = String(req.body?.seriesId || '').trim();
+        if (!ADMIN_ROUTE_ID_REGEX.test(seriesId)) {
+          res.status(400).json({ ok: false, error: 'Invalid work/series ID' });
+          return;
+        }
+        const mode = String(req.body?.mode || '').trim();
+        const nextWorks = { ...existing.watchWorkWallpapers };
+        if (mode === 'clear') {
+          delete nextWorks[seriesId];
+        } else if (mode === 'url') {
+          const cleanUrl = sanitizeServerWallpaperUrl(req.body?.url).slice(0, 1000);
+          if (!cleanUrl) {
+            res.status(400).json({ ok: false, error: 'Invalid work watch wallpaper URL' });
+            return;
+          }
+          nextWorks[seriesId] = cleanUrl;
+        } else if (mode === 'upload') {
+          const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+          nextWorks[seriesId] = saveCustomSlotImageAsset(`watch-work-${seriesId}`, dataUrl);
+        } else {
+          res.status(400).json({ ok: false, error: 'Unsupported work watch wallpaper mode' });
+          return;
+        }
+        nextState = {
+          ...nextState,
+          watchWorkWallpapers: sanitizeGlobalUrlMap(nextWorks, 150),
+        };
+      } else if (action === 'sync-state') {
+        nextState = sanitizeGlobalWallpapersState({
+          ...req.body,
+          updatedAt: nowIso,
+        });
+      } else {
+        res.status(400).json({ ok: false, error: 'Unsupported global wallpapers action' });
+        return;
+      }
+
+      writeGlobalWallpapersToDisk(nextState);
+      res.json({ ok: true, ...nextState });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update global wallpapers';
+      console.error('Failed to persist global wallpapers:', err);
+      res.status(400).json({ ok: false, error: msg });
     }
   });
 
@@ -1404,9 +2473,15 @@ async function startServer(): Promise<void> {
   app.get('/api/drive-stream/:fileId', handleDriveStream);
   app.head('/api/drive-stream/:fileId', handleDriveStream);
 
-  // Bulk import / sync episode sources (must come before :episodeId route)
-  app.post('/api/episode-sources/bulk/import', (req, res) => {
+  // Bulk import / sync episode sources (admin-only; must come before :episodeId route)
+  app.post('/api/episode-sources/bulk/import', adminMutationLimiter, async (req, res) => {
     try {
+      const admin = await verifyFirebaseAdminBearerToken(req);
+      if (!admin) {
+        res.status(403).json({ ok: false, error: 'Admin verification required' });
+        return;
+      }
+
       const incoming = req.body?.sources;
       const mode = req.body?.mode === 'replace' ? 'replace' : 'merge';
       if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
@@ -1414,10 +2489,19 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const sanitizedIncoming: Record<string, EpisodeSourceRecord> = {};
+      for (const [rawKey, rawVal] of Object.entries(incoming as Record<string, unknown>)) {
+        const cleanKey = rawKey.trim();
+        if (!ADMIN_ROUTE_ID_REGEX.test(cleanKey)) continue;
+        const cleanRec = sanitizeServerEpisodeSource(rawVal);
+        if (cleanRec) sanitizedIncoming[cleanKey] = cleanRec;
+        if (Object.keys(sanitizedIncoming).length >= 500) break;
+      }
+
       const existing = mode === 'replace' ? {} : readSourcesFromDisk();
       const next: Record<string, EpisodeSourceRecord> = {
         ...existing,
-        ...(incoming as Record<string, EpisodeSourceRecord>),
+        ...sanitizedIncoming,
       };
 
       writeSourcesToDisk(next);
@@ -1428,22 +2512,31 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Save or update a single episode source
-  app.post('/api/episode-sources/:episodeId', (req, res) => {
+  // Save or update a single episode source (admin-only)
+  app.post('/api/episode-sources/:episodeId', adminMutationLimiter, async (req, res) => {
     try {
+      const admin = await verifyFirebaseAdminBearerToken(req);
+      if (!admin) {
+        res.status(403).json({ ok: false, error: 'Admin verification required' });
+        return;
+      }
+
       const episodeId = decodeURIComponent(req.params.episodeId || '').trim();
-      if (!episodeId || episodeId.length > 200) {
+      if (!ADMIN_ROUTE_ID_REGEX.test(episodeId)) {
         res.status(400).json({ ok: false, error: 'Invalid episodeId' });
         return;
       }
 
-      const body = (req.body || {}) as EpisodeSourceRecord;
-      const existing = readSourcesFromDisk();
+      const sanitized = sanitizeServerEpisodeSource(req.body);
+      if (!sanitized) {
+        res.status(400).json({ ok: false, error: 'Invalid episode source payload' });
+        return;
+      }
 
+      const existing = readSourcesFromDisk();
       existing[episodeId] = {
         ...existing[episodeId],
-        ...body,
-        updatedAt: new Date().toISOString(),
+        ...sanitized,
       };
 
       writeSourcesToDisk(existing);
@@ -1454,11 +2547,17 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Delete an episode source override
-  app.delete('/api/episode-sources/:episodeId', (req, res) => {
+  // Delete an episode source override (admin-only)
+  app.delete('/api/episode-sources/:episodeId', adminMutationLimiter, async (req, res) => {
     try {
+      const admin = await verifyFirebaseAdminBearerToken(req);
+      if (!admin) {
+        res.status(403).json({ ok: false, error: 'Admin verification required' });
+        return;
+      }
+
       const episodeId = decodeURIComponent(req.params.episodeId || '').trim();
-      if (!episodeId) {
+      if (!ADMIN_ROUTE_ID_REGEX.test(episodeId)) {
         res.status(400).json({ ok: false, error: 'Invalid episodeId' });
         return;
       }
@@ -1900,6 +2999,402 @@ async function startServer(): Promise<void> {
       }
       res.status(502).json({ ok: false, error: 'Failed to fetch trending items' });
     }
+  });
+
+  // Entertainment Networks & Streaming Providers (strict server allowlist, TMDB_API_KEY stays isolated in server.ts)
+  const TMDB_PROVIDERS_MAP: Record<
+    string,
+    { label: string; tvNetworkId: number; watchProviderId: number }
+  > = {
+    netflix: { label: 'Netflix', tvNetworkId: 213, watchProviderId: 8 },
+    'apple-tv': { label: 'Apple TV+', tvNetworkId: 2552, watchProviderId: 350 },
+    hbo: { label: 'HBO / Max', tvNetworkId: 49, watchProviderId: 1899 },
+    'disney-plus': { label: 'Disney+', tvNetworkId: 2739, watchProviderId: 337 },
+    'prime-video': { label: 'Prime Video', tvNetworkId: 1024, watchProviderId: 9 },
+    'paramount-plus': { label: 'Paramount+', tvNetworkId: 4330, watchProviderId: 531 },
+    hulu: { label: 'Hulu', tvNetworkId: 453, watchProviderId: 15 },
+    crunchyroll: { label: 'Crunchyroll', tvNetworkId: 1112, watchProviderId: 283 },
+  };
+  const tmdbProviderCache = new Map<
+    string,
+    { expiresAt: number; payload: { ok: true; configured: true; provider: string; label: string; tv: Record<string, unknown>[]; movies: Record<string, unknown>[] } }
+  >();
+
+  app.get('/api/tmdb/provider', async (req, res) => {
+    const slug = String(req.query.id || '').trim().toLowerCase();
+    const spec = TMDB_PROVIDERS_MAP[slug];
+    if (!spec) {
+      res.status(400).json({ ok: false, error: 'Unsupported provider id' });
+      return;
+    }
+
+    const cached = tmdbProviderCache.get(slug);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.json({ ...cached.payload, cached: true });
+      return;
+    }
+
+    if (!getTmdbApiKey()) {
+      res.json({
+        ok: true,
+        configured: false,
+        provider: slug,
+        label: spec.label,
+        tv: [],
+        movies: [],
+      });
+      return;
+    }
+
+    const mapProviderList = (
+      arItems: Record<string, unknown>[],
+      enItems: Record<string, unknown>[],
+      mediaType: 'tv' | 'movie'
+    ): Record<string, unknown>[] => {
+      const enMap = new Map<number, Record<string, unknown>>();
+      for (const it of enItems) {
+        const id = Number(it.id);
+        if (id) enMap.set(id, it);
+      }
+      const seen = new Set<number>();
+      const out: Record<string, unknown>[] = [];
+      for (const item of [...arItems, ...enItems]) {
+        const id = Number(item.id);
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const enItem = enMap.get(id);
+        const posterPath = (item.poster_path || enItem?.poster_path) as string | undefined;
+        const backdropPath = (item.backdrop_path || enItem?.backdrop_path) as string | undefined;
+        const posterUrl = tmdbImageUrl(posterPath, 'w500');
+        const backdropUrl = tmdbImageUrl(backdropPath, 'w1280');
+        if (!posterUrl && !backdropUrl) continue;
+        const title = String(item.title || item.name || enItem?.title || enItem?.name || '').trim();
+        if (!title) continue;
+        const originalTitle = String(
+          item.original_title || item.original_name || enItem?.title || enItem?.name || title
+        ).trim();
+        const overview = String(item.overview || enItem?.overview || '').trim();
+        const genreIds = (
+          Array.isArray(item.genre_ids)
+            ? item.genre_ids
+            : Array.isArray(enItem?.genre_ids)
+            ? enItem.genre_ids
+            : []
+        )
+          .map((gid: unknown) => Number(gid))
+          .filter((n: number) => Number.isFinite(n));
+        const genres = genreIds
+          .map((gid: number) => TMDB_GENRE_AR_MAP[gid])
+          .filter(Boolean)
+          .slice(0, 4);
+
+        out.push({
+          externalId: `tmdb-${mediaType}-${id}`,
+          tmdbId: id,
+          mediaType,
+          source: 'tmdb',
+          title,
+          originalTitle,
+          overview,
+          posterUrl: posterUrl || backdropUrl,
+          backdropUrl: backdropUrl || posterUrl,
+          releaseDate: String(
+            item.release_date || item.first_air_date || enItem?.release_date || enItem?.first_air_date || ''
+          ),
+          voteAverage: Number(Number(item.vote_average || enItem?.vote_average || 0).toFixed(1)),
+          genres,
+          genreIds,
+        });
+      }
+      return out.slice(0, 18);
+    };
+
+    try {
+      const [arTv, enTv, arMovie, enMovie] = await Promise.all([
+        fetchTmdbJson<{ results?: Record<string, unknown>[] }>('/discover/tv', {
+          language: 'ar',
+          sort_by: 'popularity.desc',
+          with_networks: String(spec.tvNetworkId),
+          page: '1',
+        }).catch(() => null),
+        fetchTmdbJson<{ results?: Record<string, unknown>[] }>('/discover/tv', {
+          language: 'en-US',
+          sort_by: 'popularity.desc',
+          with_networks: String(spec.tvNetworkId),
+          page: '1',
+        }).catch(() => null),
+        fetchTmdbJson<{ results?: Record<string, unknown>[] }>('/discover/movie', {
+          language: 'ar',
+          sort_by: 'popularity.desc',
+          with_watch_providers: String(spec.watchProviderId),
+          watch_region: 'US',
+          page: '1',
+        }).catch(() => null),
+        fetchTmdbJson<{ results?: Record<string, unknown>[] }>('/discover/movie', {
+          language: 'en-US',
+          sort_by: 'popularity.desc',
+          with_watch_providers: String(spec.watchProviderId),
+          watch_region: 'US',
+          page: '1',
+        }).catch(() => null),
+      ]);
+
+      const payload = {
+        ok: true as const,
+        configured: true as const,
+        provider: slug,
+        label: spec.label,
+        tv: mapProviderList(arTv?.results || [], enTv?.results || [], 'tv'),
+        movies: mapProviderList(arMovie?.results || [], enMovie?.results || [], 'movie'),
+      };
+
+      tmdbProviderCache.set(slug, {
+        expiresAt: Date.now() + 6 * 60 * 60 * 1000,
+        payload,
+      });
+
+      res.json(payload);
+    } catch (err) {
+      console.error('TMDB provider error:', err);
+      if (cached) {
+        res.json({ ...cached.payload, cached: true, stale: true });
+        return;
+      }
+      res.status(502).json({ ok: false, error: 'Failed to fetch provider catalog' });
+    }
+  });
+
+  // Secure server-side TMDB trailer & visual backdrops preview proxy
+  const tmdbVideosCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      payload: {
+        ok: boolean;
+        configured: boolean;
+        tmdbId?: number;
+        mediaType?: 'tv' | 'movie';
+        trailer: {
+          key: string;
+          name: string;
+          type: string;
+          official: boolean;
+          embedUrl: string;
+        } | null;
+        backdrops: string[];
+      };
+    }
+  >();
+
+  type TmdbVideoPreviewPayload = {
+    ok: boolean;
+    configured: boolean;
+    tmdbId?: number;
+    mediaType?: 'tv' | 'movie';
+    trailer: {
+      key: string;
+      name: string;
+      type: string;
+      official: boolean;
+      embedUrl: string;
+    } | null;
+    backdrops: string[];
+  };
+
+  async function resolveTmdbVideoPreview(params: {
+    id?: number;
+    mediaType?: 'tv' | 'movie';
+    title?: string;
+    originalTitle?: string;
+  }): Promise<TmdbVideoPreviewPayload & { cached?: boolean }> {
+    const mediaType: 'tv' | 'movie' = params.mediaType === 'movie' ? 'movie' : 'tv';
+    const rawTitle = String(params.title || '').trim();
+    const rawOriginalTitle = String(params.originalTitle || '').trim();
+
+    if (!getTmdbApiKey()) {
+      return { ok: true, configured: false, trailer: null, backdrops: [] };
+    }
+
+    let resolvedId =
+      typeof params.id === 'number' && Number.isInteger(params.id) && params.id > 0
+        ? params.id
+        : 0;
+    const cacheKey = `${mediaType}:${resolvedId || `${rawOriginalTitle || rawTitle}`.toLowerCase()}`;
+    const cached = tmdbVideosCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { ...cached.payload, cached: true };
+    }
+
+    if (!resolvedId && (rawOriginalTitle || rawTitle)) {
+      const searchQ = rawOriginalTitle || rawTitle;
+      const searchRes = await fetchTmdbJson<{ results?: Record<string, unknown>[] }>(
+        `/search/${mediaType}`,
+        { query: searchQ, language: 'en-US' }
+      ).catch(() => null);
+      const firstMatch = searchRes?.results?.[0];
+      const candidateId = Number(firstMatch?.id);
+      if (Number.isInteger(candidateId) && candidateId > 0) {
+        resolvedId = candidateId;
+      }
+    }
+
+    if (!resolvedId) {
+      return { ok: true, configured: true, trailer: null, backdrops: [] };
+    }
+
+    const [videosEn, videosAr, imagesRes] = await Promise.all([
+      fetchTmdbJson<{ results?: Record<string, unknown>[] }>(
+        `/${mediaType}/${resolvedId}/videos`,
+        { language: 'en-US' }
+      ).catch(() => null),
+      fetchTmdbJson<{ results?: Record<string, unknown>[] }>(
+        `/${mediaType}/${resolvedId}/videos`,
+        { language: 'ar' }
+      ).catch(() => null),
+      fetchTmdbJson<{ backdrops?: Record<string, unknown>[] }>(
+        `/${mediaType}/${resolvedId}/images`,
+        { include_image_language: 'en,null,ar' }
+      ).catch(() => null),
+    ]);
+
+    const allVideos: Record<string, unknown>[] = [
+      ...(Array.isArray(videosEn?.results) ? videosEn.results : []),
+      ...(Array.isArray(videosAr?.results) ? videosAr.results : []),
+    ];
+
+    const youtubeKeyRegex = /^[A-Za-z0-9_-]{6,20}$/;
+    const youtubeVideos = allVideos.filter((v) => {
+      const site = String(v.site || '').toLowerCase();
+      const type = String(v.type || '').toLowerCase();
+      const key = String(v.key || '').trim();
+      return (
+        site === 'youtube' &&
+        (type === 'trailer' || type === 'teaser') &&
+        youtubeKeyRegex.test(key)
+      );
+    });
+
+    const scoreVideo = (v: Record<string, unknown>): number => {
+      const type = String(v.type || '').toLowerCase();
+      const official = Boolean(v.official);
+      let score = 0;
+      if (type === 'trailer') score += 100;
+      else if (type === 'teaser') score += 60;
+      if (official) score += 15;
+      return score;
+    };
+
+    const bestVideo =
+      youtubeVideos.length > 0
+        ? [...youtubeVideos].sort((a, b) => scoreVideo(b) - scoreVideo(a))[0]
+        : null;
+
+    const trailer = bestVideo
+      ? (() => {
+          const key = String(bestVideo.key).trim();
+          return {
+            key,
+            name: String(bestVideo.name || 'إعلان تشويقي').trim(),
+            type: String(bestVideo.type || 'Trailer').trim(),
+            official: Boolean(bestVideo.official),
+            embedUrl: `https://www.youtube-nocookie.com/embed/${encodeURIComponent(key)}?autoplay=1&mute=1&rel=0&modestbranding=1&enablejsapi=1&playsinline=1`,
+          };
+        })()
+      : null;
+
+    const backdropPaths = Array.isArray(imagesRes?.backdrops) ? imagesRes.backdrops : [];
+    const backdrops = backdropPaths
+      .map((b) => tmdbImageUrl(typeof b.file_path === 'string' ? b.file_path : undefined, 'w1280'))
+      .filter((u): u is string => Boolean(u))
+      .slice(0, 6);
+
+    const payload: TmdbVideoPreviewPayload = {
+      ok: true,
+      configured: true,
+      tmdbId: resolvedId,
+      mediaType,
+      trailer,
+      backdrops,
+    };
+
+    if (tmdbVideosCache.size > 500) {
+      const firstKey = tmdbVideosCache.keys().next().value;
+      if (firstKey) tmdbVideosCache.delete(firstKey);
+    }
+    tmdbVideosCache.set(cacheKey, {
+      expiresAt: Date.now() + 2 * 60 * 60 * 1000,
+      payload,
+    });
+
+    return payload;
+  }
+
+  app.get('/api/tmdb/videos', async (req, res) => {
+    try {
+      const rawId = Number(req.query.id);
+      const rawMediaType = String(req.query.mediaType || 'tv').toLowerCase();
+      const payload = await resolveTmdbVideoPreview({
+        id: Number.isInteger(rawId) && rawId > 0 ? rawId : undefined,
+        mediaType: rawMediaType === 'movie' ? 'movie' : 'tv',
+        title: String(req.query.title || '').trim(),
+        originalTitle: String(req.query.originalTitle || '').trim(),
+      });
+      res.json(payload);
+    } catch (err) {
+      console.error('TMDB videos proxy error:', err);
+      res.json({ ok: true, configured: true, trailer: null, backdrops: [] });
+    }
+  });
+
+  app.post('/api/tmdb/videos/batch', async (req, res) => {
+    if (!getTmdbApiKey()) {
+      res.json({ ok: true, configured: false, results: {} });
+      return;
+    }
+
+    const rawItems: unknown[] = Array.isArray(req.body?.items) ? req.body.items : [];
+    const items: Record<string, unknown>[] = rawItems
+      .slice(0, 36)
+      .filter((it: unknown): it is Record<string, unknown> => Boolean(it && typeof it === 'object'));
+
+    const results: Record<
+      string,
+      {
+        tmdbId?: number;
+        trailer: TmdbVideoPreviewPayload['trailer'];
+        backdrops: string[];
+      }
+    > = {};
+
+    const concurrency = 6;
+    for (let i = 0; i < items.length; i += concurrency) {
+      const slice = items.slice(i, i + concurrency);
+      await Promise.all(
+        slice.map(async (item: Record<string, unknown>) => {
+          const itemKey = String(item.key || '').trim();
+          if (!itemKey) return;
+          const rawId = Number(item.tmdbId);
+          const rawMediaType = String(item.mediaType || 'tv').toLowerCase();
+          try {
+            const payload = await resolveTmdbVideoPreview({
+              id: Number.isInteger(rawId) && rawId > 0 ? rawId : undefined,
+              mediaType: rawMediaType === 'movie' ? 'movie' : 'tv',
+              title: String(item.title || '').trim(),
+              originalTitle: String(item.originalTitle || '').trim(),
+            });
+            results[itemKey] = {
+              tmdbId: payload.tmdbId,
+              trailer: payload.trailer,
+              backdrops: payload.backdrops,
+            };
+          } catch {
+            results[itemKey] = { trailer: null, backdrops: [] };
+          }
+        })
+      );
+    }
+
+    res.json({ ok: true, configured: true, results });
   });
 
   // Discover / Browse / Multi-Source Search across TMDB + AniList + Kitsu + OMDb for Bulk Grabbing
@@ -2570,13 +4065,25 @@ async function startServer(): Promise<void> {
 
       res.json(payload);
     } catch (err) {
-      console.error('API discover error:', err);
+      if (!isTimeoutOrTransientFetchError(err)) {
+        console.error('API discover error:', err);
+      } else {
+        console.warn('API discover timed out; returning fallback response.');
+      }
       const staleFallback = getStaleFallback();
       if (staleFallback) {
         res.json({ ...staleFallback.payload, cached: true, stale: true });
         return;
       }
-      res.status(502).json({ ok: false, error: 'Failed to discover works from APIs' });
+      res.json({
+        ok: true,
+        configured: Boolean(getTmdbApiKey()),
+        results: [],
+        totalResults: 0,
+        totalPages: 1,
+        hasMore: false,
+        degraded: true,
+      });
     }
   });
 
@@ -2883,15 +4390,21 @@ async function startServer(): Promise<void> {
     }
   });
 
-  // Save manual TMDB binding for a series/movie ID
-  app.post('/api/tmdb/mapping', (req, res) => {
+  // Save manual TMDB binding for a series/movie ID (admin-only)
+  app.post('/api/tmdb/mapping', adminMutationLimiter, async (req, res) => {
     try {
+      const admin = await verifyFirebaseAdminBearerToken(req);
+      if (!admin) {
+        res.status(403).json({ ok: false, error: 'Admin verification required' });
+        return;
+      }
+
       const seriesId = String(req.body?.seriesId || '').trim();
       const tmdbId = Number(req.body?.tmdbId || 0);
       const mediaType = req.body?.mediaType === 'movie' ? 'movie' : 'tv';
-      const title = String(req.body?.title || '').trim();
+      const title = String(req.body?.title || '').trim().slice(0, 200);
 
-      if (!seriesId || !tmdbId || tmdbId <= 0) {
+      if (!ADMIN_ROUTE_ID_REGEX.test(seriesId) || !Number.isInteger(tmdbId) || tmdbId <= 0 || tmdbId > 100000000) {
         res.status(400).json({ ok: false, error: 'Invalid TMDB mapping payload' });
         return;
       }
@@ -3404,6 +4917,7 @@ async function startServer(): Promise<void> {
           : [],
         originalLanguage: tvOrigLang,
         seasonsCount: Number(tvBase.number_of_seasons || enTv?.number_of_seasons || 1),
+        episodesCount: Number(tvBase.number_of_episodes || enTv?.number_of_episodes || (episodes ? episodes.length : 0)),
         cast,
         sourcesUsed,
         externalRatings: {
@@ -3437,8 +4951,12 @@ async function startServer(): Promise<void> {
 
       res.json(payload);
     } catch (err) {
-      console.error('TMDB enrich error:', err);
-      res.status(502).json({ ok: false, error: 'TMDB enrich failed' });
+      if (!isTimeoutOrTransientFetchError(err)) {
+        console.error('TMDB enrich error:', err);
+      } else {
+        console.warn('TMDB enrich timed out; returning graceful empty payload.');
+      }
+      res.json({ ok: true, configured: Boolean(getTmdbApiKey()), found: false, degraded: true });
     }
   });
 
@@ -3455,6 +4973,7 @@ async function startServer(): Promise<void> {
     try {
       const parsed = new URL(rawUrl);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      if (isPrivateOrMetadataHostname(parsed.hostname)) return null;
       return {
         baseUrl: `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, ''),
         apiKey: (process.env.ADMIN_API_KEY || '').trim(),
@@ -3489,7 +5008,12 @@ async function startServer(): Promise<void> {
     });
   });
 
-  app.get('/api/torrent-proxy/files', async (req, res) => {
+  app.get('/api/torrent-proxy/files', adminMutationLimiter, async (req, res) => {
+    const admin = await verifyFirebaseAdminBearerToken(req);
+    if (!admin) {
+      res.status(403).json({ ok: false, error: 'Admin verification required' });
+      return;
+    }
     const cfg = getTorrentBackendConfig();
     if (!cfg) {
       res.status(503).json({
@@ -3559,7 +5083,12 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/torrent-proxy/inspect', async (req, res) => {
+  app.post('/api/torrent-proxy/inspect', adminMutationLimiter, async (req, res) => {
+    const admin = await verifyFirebaseAdminBearerToken(req);
+    if (!admin) {
+      res.status(403).json({ ok: false, error: 'Admin verification required' });
+      return;
+    }
     const cfg = getTorrentBackendConfig();
     if (!cfg) {
       res.status(503).json({
@@ -3623,7 +5152,12 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/torrent-proxy/sources/add', async (req, res) => {
+  app.post('/api/torrent-proxy/sources/add', adminMutationLimiter, async (req, res) => {
+    const admin = await verifyFirebaseAdminBearerToken(req);
+    if (!admin) {
+      res.status(403).json({ ok: false, error: 'Admin verification required' });
+      return;
+    }
     const cfg = getTorrentBackendConfig();
     if (!cfg) {
       res.status(503).json({
@@ -3711,7 +5245,12 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.delete('/api/torrent-proxy/remove/:infoHash', async (req, res) => {
+  app.delete('/api/torrent-proxy/remove/:infoHash', adminMutationLimiter, async (req, res) => {
+    const admin = await verifyFirebaseAdminBearerToken(req);
+    if (!admin) {
+      res.status(403).json({ ok: false, error: 'Admin verification required' });
+      return;
+    }
     const cfg = getTorrentBackendConfig();
     if (!cfg) {
       res.status(503).json({
@@ -3952,7 +5491,12 @@ async function startServer(): Promise<void> {
     app.use(
       express.static(DIST_DIR, {
         setHeaders: (res, filePath) => {
-          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js')) {
+          if (
+            filePath.endsWith('index.html') ||
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('registerSW.js') ||
+            filePath.endsWith('manifest.webmanifest')
+          ) {
             res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
           }
         },
