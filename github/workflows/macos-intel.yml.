@@ -1,0 +1,215 @@
+name: Build macOS Intel Desktop App
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'server.ts'
+      - 'firestore.rules'
+      - 'storage.rules'
+
+jobs:
+  build-macos-intel:
+    runs-on: macos-13
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build web dist
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: npm run build
+
+      - name: Prepare isolated Electron wrapper (x86_64)
+        run: |
+          mkdir -p .desktop-build/dist
+          cp -R dist/. .desktop-build/dist/
+
+          cat <<'EOF' > .desktop-build/package.json
+          {
+            "name": "aniverse-desktop",
+            "productName": "AniVerse",
+            "version": "1.0.0",
+            "description": "AniVerse desktop wrapper for macOS Intel (x86_64)",
+            "main": "main.cjs",
+            "build": {
+              "appId": "com.aniverse.desktop",
+              "productName": "AniVerse",
+              "directories": {
+                "output": "release"
+              },
+              "files": [
+                "main.cjs",
+                "dist/**/*"
+              ],
+              "mac": {
+                "category": "public.app-category.entertainment",
+                "identity": null,
+                "hardenedRuntime": false,
+                "gatekeeperAssess": false,
+                "notarize": false,
+                "target": [
+                  {
+                    "target": "dmg",
+                    "arch": ["x64"]
+                  },
+                  {
+                    "target": "zip",
+                    "arch": ["x64"]
+                  }
+                ]
+              }
+            }
+          }
+          EOF
+
+          cat <<'EOF' > .desktop-build/main.cjs
+          const { app, BrowserWindow, shell } = require('electron');
+          const http = require('http');
+          const fs = require('fs');
+          const path = require('path');
+
+          const DIST_DIR = path.resolve(__dirname, 'dist');
+          const MIME = {
+            '.html': 'text/html; charset=utf-8',
+            '.js': 'text/javascript; charset=utf-8',
+            '.mjs': 'text/javascript; charset=utf-8',
+            '.css': 'text/css; charset=utf-8',
+            '.json': 'application/json; charset=utf-8',
+            '.png': 'image/png',
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.svg': 'image/svg+xml',
+            '.ico': 'image/x-icon',
+            '.webp': 'image/webp',
+            '.woff': 'font/woff',
+            '.woff2': 'font/woff2',
+            '.vtt': 'text/vtt; charset=utf-8',
+            '.mp4': 'video/mp4',
+            '.webmanifest': 'application/manifest+json; charset=utf-8'
+          };
+
+          let staticServer = null;
+
+          function startStaticServer() {
+            return new Promise((resolve, reject) => {
+              const server = http.createServer((req, res) => {
+                const rawUrl = (req.url || '/').split('?')[0];
+                let decodedPath = '/';
+                try {
+                  decodedPath = decodeURIComponent(rawUrl);
+                } catch {
+                  res.writeHead(400);
+                  res.end('Bad Request');
+                  return;
+                }
+                const relPath = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+                let filePath = path.resolve(DIST_DIR, relPath);
+                if (!filePath.startsWith(DIST_DIR + path.sep) && filePath !== DIST_DIR) {
+                  res.writeHead(403);
+                  res.end('Forbidden');
+                  return;
+                }
+                if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+                  filePath = path.join(DIST_DIR, 'index.html');
+                }
+                const ext = path.extname(filePath).toLowerCase();
+                res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+                fs.createReadStream(filePath).pipe(res);
+              });
+              server.on('error', reject);
+              server.listen(0, '127.0.0.1', () => {
+                const addr = server.address();
+                resolve({ server, port: addr.port });
+              });
+            });
+          }
+
+          async function createWindow() {
+            const started = await startStaticServer();
+            staticServer = started.server;
+            const startUrl = `http://127.0.0.1:${started.port}/`;
+
+            const win = new BrowserWindow({
+              width: 1280,
+              height: 820,
+              minWidth: 960,
+              minHeight: 600,
+              backgroundColor: '#07070a',
+              autoHideMenuBar: true,
+              webPreferences: {
+                contextIsolation: true,
+                nodeIntegration: false,
+                sandbox: true
+              }
+            });
+
+            win.webContents.setWindowOpenHandler(({ url }) => {
+              if (/^https?:\/\//i.test(url) && !url.startsWith(startUrl)) {
+                try {
+                  const host = new URL(url).hostname;
+                  if (host === 'accounts.google.com' || host.endsWith('.firebaseapp.com')) {
+                    return { action: 'allow' };
+                  }
+                } catch {
+                  // Fall through to openExternal
+                }
+                shell.openExternal(url);
+                return { action: 'deny' };
+              }
+              return { action: 'allow' };
+            });
+
+            await win.loadURL(startUrl);
+          }
+
+          app.whenReady().then(() => {
+            createWindow();
+            app.on('activate', () => {
+              if (BrowserWindow.getAllWindows().length === 0) createWindow();
+            });
+          });
+
+          app.on('before-quit', () => {
+            if (staticServer) {
+              staticServer.close();
+              staticServer = null;
+            }
+          });
+
+          app.on('window-all-closed', () => {
+            if (process.platform !== 'darwin') app.quit();
+          });
+          EOF
+
+      - name: Install Electron packager in wrapper directory
+        working-directory: .desktop-build
+        run: npm install --save-dev electron@33 electron-builder@25
+
+      - name: Package macOS Intel (x86_64) artifact
+        working-directory: .desktop-build
+        run: npx electron-builder --mac dmg zip --x64 --publish never
+
+      - name: Upload macOS Intel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AniVerse-macOS-Intel-x86_64
+          path: |
+            .desktop-build/release/*.dmg
+            .desktop-build/release/*.zip
+          if-no-files-found: error
+          retention-days: 14
